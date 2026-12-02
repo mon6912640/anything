@@ -200,8 +200,12 @@ fn selection_restore_is_computed_from_result_ids() {
         clear_rows: vec![1, 2, 3],
         focus: Some(20),
         selected: HashSet::from([10, 20, 30]),
+        clear_all: false,
+        generation: 7,
     };
-    let restored = restore_selection(&[5, 30, 20, 10], &old);
+    // 索引整体替换后编号对应的是别的条目，不能按编号恢复
+    assert!(restore_selection(&[5, 30, 20, 10], 8, &old).is_empty());
+    let restored = restore_selection(&[5, 30, 20, 10], 7, &old);
     assert_eq!(restored, vec![
         (1, LVIS_SELECTED),
         (2, LVIS_SELECTED | LVIS_FOCUSED),
@@ -229,6 +233,59 @@ fn native_virtual_list_reset_clears_selection_without_all_item_state() {
         assert_eq!(send(list, LVM_GETITEMCOUNT, 0, 0), N as isize);
         assert_eq!(send(list, LVM_GETSELECTEDCOUNT, 0, 0), 0);
         assert_eq!(send(list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize), -1);
+    }
+}
+
+/// 测量：选中很多行时，一次保留选择的实时刷新在界面线程上要花多久。
+/// 步骤和 selection_snapshot、on_result 一样：逐个取出选中行，再逐行清掉、逐行恢复。
+#[test]
+#[ignore = "测量用，手动运行：cargo test refresh_cost -- --ignored --nocapture"]
+fn native_refresh_cost_with_large_selection() {
+    let parent = TestWindow::new();
+    let list = parent.control(WC_LISTVIEWW, LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS);
+    for n in [1_000usize, 10_000, 50_000, 200_000, 1_000_000] {
+        unsafe {
+            reset_list(list, n);
+            let all = LVITEMW { stateMask: LVIS_SELECTED, state: LVIS_SELECTED, ..std::mem::zeroed() };
+            send(list, LVM_SETITEMSTATE, usize::MAX, &all as *const _ as isize);
+            assert_eq!(send(list, LVM_GETSELECTEDCOUNT, 0, 0) as usize, n);
+
+            let t = Instant::now();
+            let mut rows = Vec::new();
+            let mut i: isize = -1;
+            loop {
+                i = send(list, LVM_GETNEXTITEM, i as usize, LVNI_SELECTED as isize);
+                if i < 0 {
+                    break;
+                }
+                rows.push(i as usize);
+            }
+            let snapshot = t.elapsed();
+
+            let t = Instant::now();
+            send(list, LVM_SETITEMCOUNT, n, (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as isize);
+            let clear = LVITEMW { stateMask: LVIS_SELECTED | LVIS_FOCUSED, ..std::mem::zeroed() };
+            for &r in &rows {
+                send(list, LVM_SETITEMSTATE, r, &clear as *const _ as isize);
+            }
+            for &r in &rows {
+                send(list, LVM_SETITEMSTATE, r, &all as *const _ as isize);
+            }
+            let restore = t.elapsed();
+            // 选中很多时的做法：一次调用清掉全部选择
+            let t = Instant::now();
+            send(list, LVM_SETITEMSTATE, usize::MAX, &clear as *const _ as isize);
+            let clear_all = t.elapsed();
+            assert_eq!(send(list, LVM_GETSELECTEDCOUNT, 0, 0), 0);
+            println!(
+                "选中 {:>7} 行：逐行（取出 {:>5.0} ms + 清除恢复 {:>6.0} ms）合计 {:>6.0} ms；一次清空 {:>5.1} ms",
+                n,
+                snapshot.as_secs_f64() * 1000.0,
+                restore.as_secs_f64() * 1000.0,
+                (snapshot + restore).as_secs_f64() * 1000.0,
+                clear_all.as_secs_f64() * 1000.0
+            );
+        }
     }
 }
 

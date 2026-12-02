@@ -3,13 +3,12 @@
 //!   anything-bench live                  实时更新正确性自测
 //!   anything-bench stress [条目数]       合成大索引，对比新旧排序（默认 100 万）
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use anything::config::Config;
-use anything::engine::apply;
+use anything::engine::{apply, preload};
 use anything::index::Index;
 use anything::query::{self, Query, SortCol};
 use anything::scan::scan_roots;
@@ -156,7 +155,8 @@ fn live() {
         evs.push(e);
     }
     println!("收到事件: {} 条", evs.len());
-    apply(&mut ix, &evs, &cfg, HashMap::new());
+    let prepared = preload(&ix, &evs, &cfg);
+    apply(&mut ix, &evs, &cfg, prepared);
     w.stop();
 
     let all = names(&ix, "");

@@ -45,6 +45,8 @@ pub struct Engine {
     pending_roots: Mutex<Vec<String>>,
     rescan_after: Mutex<Vec<String>>,
     watchers: Mutex<Option<Watchers>>,
+    /// 串行化“停旧监视、开新监视”，本身不在界面线程上等待
+    watch_gate: Mutex<()>,
     tx: Sender<Ev>,
     rx: Mutex<Option<Receiver<Ev>>>,
     status: Mutex<String>,
@@ -69,6 +71,7 @@ impl Engine {
             pending_roots: Mutex::new(Vec::new()),
             rescan_after: Mutex::new(Vec::new()),
             watchers: Mutex::new(None),
+            watch_gate: Mutex::new(()),
             tx,
             rx: Mutex::new(Some(rx)),
             status: Mutex::new(String::new()),
@@ -167,12 +170,13 @@ impl Engine {
     }
 
     fn restart_watchers(&self) {
+        let _gate = self.watch_gate.lock().unwrap();
         let roots = self.cfg().effective_roots();
-        let mut w = self.watchers.lock().unwrap();
-        if let Some(old) = w.take() {
+        let old = self.watchers.lock().unwrap().take();
+        if let Some(old) = old {
             old.stop();
         }
-        *w = Some(Watchers::start(&roots, self.tx.clone()));
+        *self.watchers.lock().unwrap() = Some(Watchers::start(&roots, self.tx.clone()));
     }
 
     /// 手工重新加载：保持原有行为，重新监视并重扫。
@@ -196,25 +200,33 @@ impl Engine {
         if !reindex {
             return;
         }
+        // 停掉旧监视要等线程退出，放到后台，避免设置窗口卡住。
+        let me = self.clone();
+        std::thread::Builder::new().name("anything-reload".into()).spawn(move || me.reindex_now()).unwrap();
+    }
+
+    fn reindex_now(self: &Arc<Self>) {
         self.restart_watchers();
         if self.scanning.load(SeqCst) {
             self.scan_cancel.store(true, SeqCst);
-            // 等当前扫描退出后再开始新的
-            let me = self.clone();
-            std::thread::spawn(move || {
-                while me.scanning.load(SeqCst) {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                me.rescan();
-            });
-        } else {
-            self.rescan();
+            while self.scanning.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
+        self.rescan();
     }
 
     /// 后台重扫所有根目录；扫描期间旧索引照常可搜，每个盘扫完原子替换
     pub fn rescan(self: &Arc<Self>) {
-        self.rescan_roots(self.cfg().effective_roots());
+        // 判断根目录是否存在要访问磁盘，网络盘离线、硬盘休眠时会等很久，不在调用方线程（可能是界面线程）上做
+        let me = self.clone();
+        std::thread::Builder::new()
+            .name("anything-roots".into())
+            .spawn(move || {
+                let roots = me.cfg().effective_roots();
+                me.rescan_roots(roots);
+            })
+            .unwrap();
     }
 
     /// 重扫指定的根目录（其余根目录保持不变）。正在扫描时排队，等这一轮结束再扫。
@@ -301,12 +313,13 @@ impl Engine {
         ix.append(&part);
         drop(part);
         ix.rebuild_map();
-        // 扫描期间这个根目录下发生的变化补上去
+        // 扫描期间这个根目录下发生的变化补上去。读盘在写锁之外，这里动的是一份还没发布的索引。
         let evs: Vec<Ev> = replay
             .as_ref()
             .map(|v| v.iter().filter(|e| e.root().eq_ignore_ascii_case(root)).cloned().collect())
             .unwrap_or_default();
-        apply(&mut ix, &evs, cfg, HashMap::new());
+        let prepared = preload(&ix, &evs, cfg);
+        apply(&mut ix, &evs, cfg, prepared);
         if last {
             *replay = None;
         }
@@ -351,22 +364,18 @@ impl Engine {
         }
         evs.retain(|e| !matches!(e, Ev::Overflow { .. }));
         if !evs.is_empty() {
-            // 新出现的目录先在锁外扫描子树，缩短写锁时间
-            let mut pre: HashMap<usize, Vec<SubEntry>> = HashMap::new();
-            for (k, e) in evs.iter().enumerate() {
-                if let Ev::Add { root, rel, info: Some(i) } = e {
-                    if i.attr & ATTR_DIR != 0 && should_recurse(i.attr, i.tag) {
-                        let full = join(root, rel);
-                        if !cfg.is_excluded_path(&full) {
-                            pre.insert(k, scan_subtree(&full, &cfg));
-                        }
-                    }
-                }
-            }
+            // 先在读锁下决定要读哪些路径，松锁后再读盘，最后才短暂拿写锁。
+            // replay 锁要在做计划之前拿：publish_root 也持有它来换索引，
+            // 这样计划和应用之间索引不会被整体换掉，计划不会过时。搜索只拿读锁，不受影响。
             let mut replay = self.replay.lock().unwrap();
+            let jobs = {
+                let ix = self.index.read().unwrap();
+                plan_io(&ix, &evs, &cfg)
+            };
+            let prepared = run_io(jobs, &cfg);
             {
                 let mut ix = self.index.write().unwrap();
-                apply(&mut ix, &evs, &cfg, pre);
+                apply(&mut ix, &evs, &cfg, prepared);
             }
             if let Some(r) = replay.as_mut() {
                 r.extend(evs);
@@ -426,20 +435,23 @@ impl Engine {
         let _g = self.save_lock.lock().unwrap();
         let _ = std::fs::create_dir_all(crate::config::data_dir());
         self.dirty.store(false, SeqCst);
-        let ok = {
+        // 读锁下只在内存里编码，写盘放到锁外：写盘慢时（机械硬盘、杀毒扫描），
+        // 期间来的文件变化会排队等写锁，而写者优先的读写锁会让界面线程的读锁也跟着等。
+        let data = {
             let ix = self.index.read().unwrap();
-            !ix.is_empty() && store::save(&ix, &index_path()).is_ok()
+            if ix.is_empty() { None } else { Some(store::encode(&ix)) }
         };
+        let ok = data.is_some_and(|d| store::write_file(&index_path(), &d).is_ok());
         if !ok {
             self.dirty.store(true, SeqCst);
         }
     }
 
-    /// 退出前调用
+    /// 退出前调用。只通知监视线程停下，不在界面线程上等它们退出。
     pub fn shutdown(&self) {
         self.scan_cancel.store(true, SeqCst);
         if let Some(w) = self.watchers.lock().unwrap().take() {
-            w.stop();
+            std::thread::Builder::new().name("anything-unwatch".into()).spawn(move || w.stop()).ok();
         }
         if self.dirty.load(SeqCst) && !self.scanning.load(SeqCst) {
             self.save();
@@ -476,14 +488,8 @@ fn add_path(ix: &mut Index, cfg: &Config, root: &str, rel: &str, info: Option<In
         return;
     }
     let Some(p) = ix.resolve(root, d) else { return };
+    let Some(info) = info else { return };
     let full = join(&dir_full, n);
-    let info = match info {
-        Some(i) => i,
-        None => match stat(&full) {
-            Some(r) => Info::from(r),
-            None => return,
-        },
-    };
     let folded = fold(n);
     let is_dir = info.attr & ATTR_DIR != 0;
     if let Some(e) = ix.lookup(p, &folded) {
@@ -498,17 +504,96 @@ fn add_path(ix: &mut Index, cfg: &Config, root: &str, rel: &str, info: Option<In
     let py = if cfg.pinyin { pinyin_initials(n) } else { None };
     let id = ix.push(n, &folded, py.as_deref(), p, flags, if is_dir { 0 } else { info.size }, info.mtime);
     if rec {
-        let subs = pre.unwrap_or_else(|| scan_subtree(&full, cfg));
-        insert_subtree(ix, id, subs);
+        if let Some(subs) = pre {
+            insert_subtree(ix, id, subs);
+        }
     }
 }
 
-/// 把一批文件系统事件应用到索引
-pub fn apply(ix: &mut Index, evs: &[Ev], cfg: &Config, mut pre: HashMap<usize, Vec<SubEntry>>) {
+struct IoJob {
+    key: usize,
+    full: String,
+    info: Option<Info>,
+    /// 读到属性后，如果是普通目录就扫描子树
+    tree: bool,
+}
+
+pub struct Prepared {
+    info: HashMap<usize, Info>,
+    subs: HashMap<usize, Vec<SubEntry>>,
+}
+
+fn plan_io(ix: &Index, evs: &[Ev], cfg: &Config) -> Vec<IoJob> {
+    let mut jobs = Vec::new();
+    for (k, ev) in evs.iter().enumerate() {
+        match ev {
+            Ev::Add { root, rel, info } => {
+                let full = join(root, rel);
+                if cfg.is_excluded_path(&full) {
+                    continue;
+                }
+                match info {
+                    Some(i) if i.attr & ATTR_DIR != 0 && should_recurse(i.attr, i.tag) => {
+                        jobs.push(IoJob { key: k, full, info: Some(*i), tree: true });
+                    }
+                    Some(_) => {}
+                    None => jobs.push(IoJob { key: k, full, info: None, tree: true }),
+                }
+            }
+            Ev::Mod { root, rel, info: None } => {
+                jobs.push(IoJob { key: k, full: join(root, rel), info: None, tree: false });
+            }
+            Ev::Ren { root, old, new, info } => {
+                if find(ix, root, old).is_some() {
+                    continue;
+                }
+                let full = join(root, new);
+                if cfg.is_excluded_path(&full) {
+                    continue;
+                }
+                jobs.push(IoJob { key: k, full, info: *info, tree: true });
+            }
+            _ => {}
+        }
+    }
+    jobs
+}
+
+fn run_io(jobs: Vec<IoJob>, cfg: &Config) -> Prepared {
+    let mut info = HashMap::new();
+    let mut subs = HashMap::new();
+    for job in jobs {
+        let got = match job.info {
+            Some(i) => i,
+            None => match stat(&job.full).map(Info::from) {
+                Some(i) => i,
+                None => continue,
+            },
+        };
+        let name = split_parent(&job.full).1;
+        let rec = job.tree && got.attr & ATTR_DIR != 0 && should_recurse(got.attr, got.tag) && !cfg.is_excluded_dir(&job.full, &fold(name));
+        if rec {
+            subs.insert(job.key, scan_subtree(&job.full, cfg));
+        }
+        info.insert(job.key, got);
+    }
+    Prepared { info, subs }
+}
+
+/// 在不持有索引写锁的情况下，把事件里缺的属性和新目录的子树读好。
+pub fn preload(ix: &Index, evs: &[Ev], cfg: &Config) -> Prepared {
+    run_io(plan_io(ix, evs, cfg), cfg)
+}
+
+/// 把一批文件系统事件应用到索引。读盘由 `preload` 提前完成，这里不再访问磁盘。
+pub fn apply(ix: &mut Index, evs: &[Ev], cfg: &Config, mut prepared: Prepared) {
     let mut need_prop = false;
     for (k, ev) in evs.iter().enumerate() {
         match ev {
-            Ev::Add { root, rel, info } => add_path(ix, cfg, root, rel, *info, pre.remove(&k)),
+            Ev::Add { root, rel, info } => {
+                let info = info.or_else(|| prepared.info.remove(&k));
+                add_path(ix, cfg, root, rel, info, prepared.subs.remove(&k));
+            }
             Ev::Del { root, rel } => {
                 if let Some(e) = find(ix, root, rel) {
                     need_prop |= ix.is_dir(e);
@@ -517,7 +602,7 @@ pub fn apply(ix: &mut Index, evs: &[Ev], cfg: &Config, mut pre: HashMap<usize, V
             }
             Ev::Mod { root, rel, info } => {
                 if let Some(e) = find(ix, root, rel) {
-                    let info = info.or_else(|| stat(&join(root, rel)).map(Info::from));
+                    let info = info.or_else(|| prepared.info.remove(&k));
                     if let Some(i) = info {
                         ix.mtime[e as usize] = i.mtime;
                         if !ix.is_dir(e) {
@@ -553,7 +638,10 @@ pub fn apply(ix: &mut Index, evs: &[Ev], cfg: &Config, mut pre: HashMap<usize, V
                         need_prop |= ix.is_dir(e);
                         ix.mark_deleted(e);
                     }
-                    (None, Some(_)) => add_path(ix, cfg, root, new, *info, None),
+                    (None, Some(_)) => {
+                        let info = info.or_else(|| prepared.info.remove(&k));
+                        add_path(ix, cfg, root, new, info, prepared.subs.remove(&k));
+                    }
                     (None, None) => {}
                 }
             }
@@ -562,5 +650,216 @@ pub fn apply(ix: &mut Index, evs: &[Ev], cfg: &Config, mut pre: HashMap<usize, V
     }
     if need_prop {
         ix.propagate_deletes();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    use std::sync::{Arc, Barrier, TryLockError};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::config::Config;
+    use crate::scan::scan_subtree;
+
+    #[derive(Debug)]
+    struct Hold {
+        elapsed_us: u64,
+        blocked_us: u64,
+        hits: u64,
+        entries: usize,
+    }
+
+    fn seed(root: &str) -> Arc<Engine> {
+        let engine = Engine::new(Config::default());
+        let mut ix = Index::new();
+        ix.push(root, &fold(root), None, NONE, F_DIR, 0, 0);
+        *engine.index.write().unwrap() = ix;
+        engine
+    }
+
+    /// 观察者只在拿到读锁后让出 1ms，避免自己把写锁饿死。
+    fn measure(engine: Arc<Engine>, body: impl FnOnce(&Arc<Engine>) + Send) -> Hold {
+        let start = Arc::new(Barrier::new(2));
+        let stop = Arc::new(AtomicBool::new(false));
+        let blocked_us = Arc::new(AtomicU64::new(0));
+        let hits = Arc::new(AtomicU64::new(0));
+        let observer = {
+            let engine = engine.clone();
+            let start = start.clone();
+            let stop = stop.clone();
+            let blocked_us = blocked_us.clone();
+            let hits = hits.clone();
+            std::thread::spawn(move || {
+                start.wait();
+                while !stop.load(SeqCst) {
+                    match engine.index.try_read() {
+                        Ok(guard) => {
+                            drop(guard);
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(TryLockError::WouldBlock) => {
+                            let t0 = Instant::now();
+                            hits.fetch_add(1, SeqCst);
+                            loop {
+                                match engine.index.try_read() {
+                                    Ok(guard) => {
+                                        drop(guard);
+                                        blocked_us.fetch_add(t0.elapsed().as_micros() as u64, SeqCst);
+                                        break;
+                                    }
+                                    Err(TryLockError::WouldBlock) => std::thread::yield_now(),
+                                    Err(TryLockError::Poisoned(e)) => Err(e).unwrap(),
+                                }
+                            }
+                        }
+                        Err(TryLockError::Poisoned(e)) => Err(e).unwrap(),
+                    }
+                }
+            })
+        };
+        start.wait();
+        let began = Instant::now();
+        body(&engine);
+        let elapsed_us = began.elapsed().as_micros() as u64;
+        let entries = engine.index.read().unwrap().len();
+        stop.store(true, SeqCst);
+        observer.join().unwrap();
+        Hold { elapsed_us, blocked_us: blocked_us.load(SeqCst), hits: hits.load(SeqCst), entries }
+    }
+
+    fn dir_info() -> Info {
+        Info { attr: ATTR_DIR, tag: 0, size: 0, mtime: 1 }
+    }
+
+    #[test]
+    fn rename_of_indexed_directory_keeps_children_without_rescan() {
+        let mut ix = Index::new();
+        let root = ix.push("C:\\work", &fold("C:\\work"), None, NONE, F_DIR, 0, 0);
+        let dir = ix.push("old", &fold("old"), None, root, F_DIR, 0, 0);
+        ix.push("a.txt", &fold("a.txt"), None, dir, 0, 1, 1);
+        let evs = vec![Ev::Ren {
+            root: Arc::from("C:\\work"),
+            old: "old".into(),
+            new: "new".into(),
+            info: Some(dir_info()),
+        }];
+        let cfg = Config::default();
+        let prepared = preload(&ix, &evs, &cfg);
+        assert!(prepared.subs.is_empty(), "索引里已有的目录不应再扫子树");
+        apply(&mut ix, &evs, &cfg, prepared);
+        let new_id = ix.resolve("C:\\work", "new").expect("新目录");
+        assert!(ix.lookup(new_id, &fold("a.txt")).is_some(), "子文件应跟着目录走");
+    }
+
+    #[test]
+    fn rename_and_fat_add_scan_outside_write_lock() {
+        let root_path = std::env::temp_dir().join(format!("anything-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root_path);
+        let tree = root_path.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        for d in 0..200 {
+            let dir = tree.join(format!("d{d:03}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in 0..4 {
+                std::fs::write(dir.join(format!("f{f}.txt")), b"x").unwrap();
+            }
+        }
+        let root = root_path.to_string_lossy().trim_end_matches('\\').to_string();
+        let _ = scan_subtree(&tree.to_string_lossy(), &Config::default());
+
+        let ren = measure(seed(&root), |engine| {
+            engine.apply_batch(vec![Ev::Ren {
+                root: Arc::from(root.as_str()),
+                old: "missing".into(),
+                new: "tree".into(),
+                info: Some(dir_info()),
+            }]);
+        });
+        let add = measure(seed(&root), |engine| {
+            engine.apply_batch(vec![Ev::Add {
+                root: Arc::from(root.as_str()),
+                rel: "tree".into(),
+                info: Some(dir_info()),
+            }]);
+        });
+        let fat = measure(seed(&root), |engine| {
+            engine.apply_batch(vec![Ev::Add { root: Arc::from(root.as_str()), rel: "tree".into(), info: None }]);
+        });
+        let _ = std::fs::remove_dir_all(&root_path);
+
+        let outside = |h: &Hold, label: &str| {
+            assert!(h.entries > 500, "{label} 没有扫进子树: {h:?}");
+            assert!(
+                h.hits == 0 || h.blocked_us * 2 < h.elapsed_us,
+                "{label} 扫描占住了写锁: blocked {}us / elapsed {}us / hits {}",
+                h.blocked_us,
+                h.elapsed_us,
+                h.hits
+            );
+        };
+        outside(&ren, "改名");
+        outside(&add, "带扩展信息的新增");
+        outside(&fat, "无扩展信息的新增");
+    }
+
+    /// 另起进程调用 SHGetFileInfoW。调用进程超时仍不返回时，由父进程结束它。
+    /// 会向不可达地址发一次 SMB 请求，默认测试不跑。
+    #[test]
+    #[ignore]
+    fn dead_unc_icon_lookup_blocks_caller() {
+        if std::env::var_os("ANYTHING_PROBE_SHGFI").is_some() {
+            println!("PROBE_ENTER");
+            let _ = std::io::stdout().flush();
+            unsafe {
+                use windows_sys::Win32::UI::Shell::{SHFILEINFOW, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGetFileInfoW};
+                let mut sfi: SHFILEINFOW = std::mem::zeroed();
+                SHGetFileInfoW(
+                    crate::util::wide(r"\\192.0.2.1\share\a.txt").as_ptr(),
+                    0,
+                    &mut sfi,
+                    std::mem::size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_SYSICONINDEX | SHGFI_SMALLICON,
+                );
+            }
+            println!("PROBE_LEAVE");
+            return;
+        }
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("dead_unc_icon_lookup_blocks_caller")
+            .env("ANYTHING_PROBE_SHGFI", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            while out.read_line(&mut line).unwrap_or(0) > 0 {
+                let _ = tx.send(line.clone());
+                line.clear();
+            }
+        });
+        let entered = rx.recv_timeout(Duration::from_secs(8)).is_ok();
+        let began = Instant::now();
+        let mut exited = false;
+        while began.elapsed() < Duration::from_secs(4) {
+            if child.try_wait().unwrap().is_some() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(entered, "探针进程没有执行到 SHGetFileInfoW");
+        assert!(!exited, "SHGetFileInfoW 在 4 秒内返回了，这条路径没有堵住调用线程");
     }
 }

@@ -2,7 +2,7 @@
 //! 保存时顺带清理已删除条目（重新编号）。
 
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::path::Path;
 
 use rayon::prelude::*;
@@ -18,6 +18,28 @@ fn as_bytes<T: Copy>(v: &[T]) -> &[u8] {
 }
 
 pub fn save(ix: &Index, path: &Path) -> io::Result<()> {
+    write_file(path, &encode(ix))
+}
+
+/// 把索引编码成文件内容。只读内存，调用方可以持读锁调用，写盘放到锁外。
+pub fn encode(ix: &Index) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ix.mem_bytes() / 2);
+    encode_to(ix, &mut out).expect("写入内存缓冲不会失败");
+    out
+}
+
+/// 先写临时文件再改名，写到一半断电也不会坏掉原来的索引
+pub fn write_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(data)?;
+        f.flush()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+fn encode_to(ix: &Index, w: &mut impl Write) -> io::Result<()> {
     let n = ix.len();
     let alive = ix.alive_mask();
     let mut newid = vec![NONE; n];
@@ -62,9 +84,7 @@ pub fn save(ix: &Index, path: &Path) -> io::Result<()> {
         }
     }
 
-    let tmp = path.with_extension("tmp");
     {
-        let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
         w.write_all(MAGIC)?;
         w.write_all(&VERSION.to_le_bytes())?;
         for v in [m as u64, name_bytes as u64, py_owner.len() as u64, py_len as u64] {
@@ -89,9 +109,7 @@ pub fn save(ix: &Index, path: &Path) -> io::Result<()> {
                 w.write_all(&ix.py_buf[ix.py_off[k] as usize..ix.py_off[k + 1] as usize])?;
             }
         }
-        w.flush()?;
     }
-    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 

@@ -163,21 +163,27 @@ fn watch_root(root: Arc<str>, tx: Sender<Ev>, stop: SendHandle) {
         let base = buf.as_ptr() as *const u8;
         let mut p = 0usize;
         loop {
+            if p >= bytes as usize {
+                break;
+            }
             let (next, action, name, info) = unsafe {
                 if extended {
-                    let fi = base.add(p) as *const FILE_NOTIFY_EXTENDED_INFORMATION;
-                    let name = name_from(std::ptr::addr_of!((*fi).FileName) as *const u16, (*fi).FileNameLength);
+                    // NextEntryOffset 不保证 8 字节对齐，按结构体对齐要求直接解引用会在调试构建里把进程打崩。
+                    let fi = std::ptr::read_unaligned(base.add(p) as *const FILE_NOTIFY_EXTENDED_INFORMATION);
+                    let name_at = p + std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, FileName);
+                    let name = name_from(base.add(name_at) as *const u16, fi.FileNameLength);
                     let info = Info {
-                        attr: (*fi).FileAttributes,
-                        tag: (*fi).Anonymous.ReparsePointTag,
-                        size: (*fi).FileSize as u64,
-                        mtime: (*fi).LastModificationTime as u64,
+                        attr: fi.FileAttributes,
+                        tag: fi.Anonymous.ReparsePointTag,
+                        size: fi.FileSize as u64,
+                        mtime: fi.LastModificationTime as u64,
                     };
-                    ((*fi).NextEntryOffset, (*fi).Action, name, Some(info))
+                    (fi.NextEntryOffset, fi.Action, name, Some(info))
                 } else {
-                    let fi = base.add(p) as *const FILE_NOTIFY_INFORMATION;
-                    let name = name_from(std::ptr::addr_of!((*fi).FileName) as *const u16, (*fi).FileNameLength);
-                    ((*fi).NextEntryOffset, (*fi).Action, name, None)
+                    let fi = std::ptr::read_unaligned(base.add(p) as *const FILE_NOTIFY_INFORMATION);
+                    let name_at = p + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
+                    let name = name_from(base.add(name_at) as *const u16, fi.FileNameLength);
+                    (fi.NextEntryOffset, fi.Action, name, None)
                 }
             };
             let root = root.clone();

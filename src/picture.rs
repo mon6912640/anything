@@ -766,7 +766,7 @@ pub fn decode_psd(f: &mut File, limit: u32) -> Result<(Decoded, u32, u32, bool),
     let w = r.u32()? as usize;
     let depth = r.u16()?;
     let mode = r.u16()?;
-    if w == 0 || h == 0 || channels == 0 || !matches!(depth, 8 | 16 | 32) {
+    if w == 0 || h == 0 || channels == 0 || channels > 64 || !matches!(depth, 8 | 16 | 32) {
         return Err("不支持的 PSD 位深".into());
     }
     let mode_name = match mode {
@@ -776,8 +776,11 @@ pub fn decode_psd(f: &mut File, limit: u32) -> Result<(Decoded, u32, u32, bool),
         4 => "CMYK",
         _ => return Err("不支持的 PSD 颜色模式（仅支持 RGB/CMYK/灰度/索引色）".into()),
     };
-    // 颜色模式数据（索引色的调色板）
+    // 颜色模式数据（索引色的调色板）。先看声明的长度，避免按文件里的数字直接分配。
     let cm_len = r.u32()? as usize;
+    if cm_len > 1 << 20 {
+        return Err("图片太大".into());
+    }
     let cm = r.buf(cm_len)?;
     if mode == 2 && cm.len() < 768 {
         return Err(bad());
@@ -815,12 +818,20 @@ pub fn decode_psd(f: &mut File, limit: u32) -> Result<(Decoded, u32, u32, bool),
     let used = if has_alpha { color_ch + 1 } else { color_ch };
 
     let bps = depth as usize / 8;
-    let row_bytes = w * bps;
+    let row_bytes = w.checked_mul(bps).ok_or_else(|| "图片太大".to_string())?;
+    if row_bytes > 64 << 20 {
+        return Err("图片太大".into());
+    }
     let data_start;
     let mut row_len: Vec<u64> = Vec::new();
     if comp == 1 {
-        let cnt = channels * h;
-        let b = r.buf(cnt * if psb { 4 } else { 2 })?;
+        let width = if psb { 4 } else { 2 };
+        let cnt = channels.checked_mul(h).ok_or_else(|| "图片太大".to_string())?;
+        let nbytes = cnt.checked_mul(width).ok_or_else(|| "图片太大".to_string())?;
+        if nbytes > 16 << 20 {
+            return Err("图片太大".into());
+        }
+        let b = r.buf(nbytes)?;
         row_len = if psb {
             b.chunks_exact(4).map(|c| u32::from_be_bytes(c.try_into().unwrap()) as u64).collect()
         } else {
@@ -948,5 +959,84 @@ mod tests {
         let mut out = [0u8; 6];
         unpack_bits(&[2, 1, 2, 3, 0xFE, 9], &mut out);
         assert_eq!(out, [1, 2, 3, 9, 9, 9]);
+    }
+
+    #[test]
+    fn psd_1x1_rgb_still_decodes() {
+        let mut d = Vec::new();
+        d.extend_from_slice(b"8BPS");
+        d.extend_from_slice(&1u16.to_be_bytes());
+        d.extend_from_slice(&[0u8; 6]);
+        d.extend_from_slice(&3u16.to_be_bytes());
+        d.extend_from_slice(&1u32.to_be_bytes());
+        d.extend_from_slice(&1u32.to_be_bytes());
+        d.extend_from_slice(&8u16.to_be_bytes());
+        d.extend_from_slice(&3u16.to_be_bytes());
+        d.extend_from_slice(&0u32.to_be_bytes());
+        d.extend_from_slice(&0u32.to_be_bytes());
+        d.extend_from_slice(&0u32.to_be_bytes());
+        d.extend_from_slice(&0u16.to_be_bytes());
+        d.extend_from_slice(&[255, 0, 0]);
+        let path = std::env::temp_dir().join(format!("anything-psd-1x1-{}.psd", std::process::id()));
+        std::fs::write(&path, d).unwrap();
+        let mut f = File::open(&path).unwrap();
+        let (img, w, h, psb) = decode_psd(&mut f, 1024).expect("1x1 PSD 应能解码");
+        drop(f);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((w, h, psb), (1, 1, false));
+        assert_eq!((img.w, img.h), (1, 1));
+        assert_eq!(&img.bgra[..4], &[0, 0, 255, 255]);
+    }
+
+    /// 颜色模式段和压缩行表的声明长度过大时，在按声明分配之前就拒绝（报“图片太大”而不是“文件不完整”）。
+    #[test]
+    fn psd_declared_sizes_are_rejected_before_allocation() {
+        fn header(cm_len: u32) -> Vec<u8> {
+            let mut d = Vec::new();
+            d.extend_from_slice(b"8BPS");
+            d.extend_from_slice(&1u16.to_be_bytes());
+            d.extend_from_slice(&[0u8; 6]);
+            d.extend_from_slice(&3u16.to_be_bytes());
+            d.extend_from_slice(&1u32.to_be_bytes());
+            d.extend_from_slice(&1u32.to_be_bytes());
+            d.extend_from_slice(&8u16.to_be_bytes());
+            d.extend_from_slice(&3u16.to_be_bytes());
+            d.extend_from_slice(&cm_len.to_be_bytes());
+            d
+        }
+
+        let dir = std::env::temp_dir().join(format!("anything-psd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.psd");
+        std::fs::write(&path, header(64 << 20)).unwrap();
+
+        let err = {
+            let mut f = File::open(&path).unwrap();
+            match decode_psd(&mut f, 1024) {
+                Ok(_) => String::from("意外解码成功"),
+                Err(e) => e,
+            }
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("图片太大"), "{err}");
+
+        let mut rows = header(0);
+        // 宽 1、高 800 万、4 通道、RLE。行表约 64MB，应在分配前拒绝。
+        rows[12..14].copy_from_slice(&4u16.to_be_bytes());
+        rows[14..18].copy_from_slice(&8_000_000u32.to_be_bytes());
+        rows.extend_from_slice(&0u32.to_be_bytes()); // 图像资源
+        rows.extend_from_slice(&0u32.to_be_bytes()); // 图层
+        rows.extend_from_slice(&1u16.to_be_bytes()); // RLE
+        let path = std::env::temp_dir().join(format!("anything-psd-rows-{}.psd", std::process::id()));
+        std::fs::write(&path, rows).unwrap();
+        let mut f = File::open(&path).unwrap();
+        let err = match decode_psd(&mut f, 1024) {
+            Ok(_) => String::from("意外解码成功"),
+            Err(e) => e,
+        };
+        drop(f);
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("图片太大"), "{err}");
     }
 }

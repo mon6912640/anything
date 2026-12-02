@@ -43,6 +43,9 @@ const WM_APP_INDEX: u32 = WM_APP + 2;
 const WM_APP_TRAY: u32 = WM_APP + 3;
 const WM_APP_SHOW: u32 = WM_APP + 4;
 const WM_APP_PREVIEW: u32 = WM_APP + 5;
+const WM_APP_ICON: u32 = WM_APP + 6;
+const WM_APP_FILEICON: u32 = WM_APP + 7;
+const WM_APP_SHELLFAIL: u32 = WM_APP + 8;
 
 const PV_CLASS: &str = "AnythingPreview";
 
@@ -143,6 +146,8 @@ struct Pending {
     clear_rows: Vec<usize>,
     /// 后台算好的新选择/焦点位置，避免在 UI 线程遍历全部结果。
     restore: Vec<(usize, u32)>,
+    /// 旧选择太多，不逐行清除，一次清空全部选择
+    clear_all: bool,
 }
 
 /// 发起搜索时保存的选择状态；新结果返回后在后台计算对应的新位置。
@@ -150,6 +155,18 @@ struct Selection {
     clear_rows: Vec<usize>,
     focus: Option<u32>,
     selected: HashSet<u32>,
+    /// 选中太多，刷新后不恢复选择，一次清空
+    clear_all: bool,
+    /// 这些条目编号所属的索引代数；索引整体替换后编号不再对应原来的条目
+    generation: u64,
+}
+
+/// 保留选择的刷新要在界面线程上逐行取出、清除、恢复选中状态，每行约 9 微秒（实测 100 万行 8 秒多）。
+/// 超过这个数就不自动刷新；必须刷新时一次清空选择，只保留焦点。
+const MAX_KEEP_SELECTION: usize = 5000;
+
+fn many_selected() -> bool {
+    selected_count() > MAX_KEEP_SELECTION
 }
 
 /// 预览面板正在显示的条目
@@ -178,6 +195,45 @@ struct PvDone {
     res: Result<Picture, String>,
 }
 
+struct IconReq {
+    seq: u64,
+    path: String,
+    dir: bool,
+}
+
+struct SendIcon(HICON);
+unsafe impl Send for SendIcon {}
+
+struct IconDone {
+    seq: u64,
+    icon: SendIcon,
+}
+
+/// 列表里按真实路径取图标的请求（exe、快捷方式等每个文件图标不同）
+struct FileIconReq {
+    era: u64,
+    id: u32,
+    path: String,
+}
+
+struct FileIconDone {
+    era: u64,
+    id: u32,
+    icon: i32,
+}
+
+/// 列表图标的后台查询。SHGetFileInfoW 遇到断开的网络路径会卡很久，不能放在界面线程。
+struct FileIcons {
+    /// 已查到的系统图标索引，-1 表示没取到、用扩展名图标
+    cache: HashMap<u32, i32>,
+    pending: HashSet<u32>,
+    /// 缓存对应的索引代数；索引整体替换后 id 不再可靠，整份丢弃
+    era: u64,
+    latest: Arc<AtomicU64>,
+    tx: Option<mpsc::Sender<FileIconReq>>,
+    done: Arc<Mutex<Vec<FileIconDone>>>,
+}
+
 struct Preview {
     hwnd: HWND,
     on: bool,
@@ -200,6 +256,10 @@ struct Preview {
     done: Arc<Mutex<Option<PvDone>>>,
     cache: Vec<(FileKey, Arc<Picture>)>,
     icon: HICON,
+    icon_seq: u64,
+    icon_latest: Arc<AtomicU64>,
+    icon_tx: Option<mpsc::Sender<IconReq>>,
+    icon_done: Arc<Mutex<Option<IconDone>>>,
     checker: HBRUSH,
     checker_bmp: HBITMAP,
     checker_dpi: u32,
@@ -230,7 +290,9 @@ struct App {
     bufs: [Vec<u16>; 4],
     buf_i: usize,
     ext_icons: HashMap<Vec<u8>, i32>,
-    file_icons: HashMap<u32, i32>,
+    file_icons: FileIcons,
+    /// 后台打开失败的路径，交回界面线程提示
+    shell_fails: Arc<Mutex<Vec<String>>>,
     last_focus: HWND,
     count_text: String,
     state_text: String,
@@ -328,7 +390,17 @@ fn main() {
                         cbData: (buf.len() * 2) as u32,
                         lpData: buf.as_mut_ptr() as *mut c_void,
                     };
-                    SendMessageW(h, WM_COPYDATA, 0, &cds as *const COPYDATASTRUCT as isize);
+                    // 已运行的实例卡住时不能一直等，否则右键“在此搜索”会堆出一串挂起的进程
+                    let mut res = 0usize;
+                    SendMessageTimeoutW(
+                        h,
+                        WM_COPYDATA,
+                        0,
+                        &cds as *const COPYDATASTRUCT as isize,
+                        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                        3000,
+                        &mut res,
+                    );
                 } else {
                     PostMessageW(h, WM_APP_SHOW, 0, 0);
                 }
@@ -373,7 +445,15 @@ fn main() {
         bufs: Default::default(),
         buf_i: 0,
         ext_icons: HashMap::new(),
-        file_icons: HashMap::new(),
+        file_icons: FileIcons {
+            cache: HashMap::new(),
+            pending: HashSet::new(),
+            era: 0,
+            latest: Arc::new(AtomicU64::new(0)),
+            tx: None,
+            done: Arc::new(Mutex::new(Vec::new())),
+        },
+        shell_fails: Arc::new(Mutex::new(Vec::new())),
         last_focus: null_mut(),
         count_text: String::new(),
         state_text: String::new(),
@@ -399,6 +479,10 @@ fn main() {
             done: Arc::new(Mutex::new(None)),
             cache: Vec::new(),
             icon: null_mut(),
+            icon_seq: 0,
+            icon_latest: Arc::new(AtomicU64::new(0)),
+            icon_tx: None,
+            icon_done: Arc::new(Mutex::new(None)),
             checker: null_mut(),
             checker_bmp: null_mut(),
             checker_dpi: 0,
@@ -629,6 +713,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_APP_PREVIEW => {
                 pv_on_done();
+                return 0;
+            }
+            WM_APP_ICON => {
+                pv_on_icon();
+                return 0;
+            }
+            WM_APP_FILEICON => {
+                on_file_icons();
+                return 0;
+            }
+            WM_APP_SHELLFAIL => {
+                let failed = std::mem::take(&mut *a.shell_fails.lock().unwrap());
+                if !failed.is_empty() {
+                    message_box(&format!("无法打开：\n{}", failed.join("\n")), TITLE, MB_ICONWARNING);
+                }
                 return 0;
             }
             // 列表和预览面板之间的分隔条
@@ -872,7 +971,6 @@ fn clear_results() {
     let a = app();
     a.results.clear();
     a.res_gen = a.engine.generation.load(SeqCst);
-    a.file_icons.clear();
     a.count_text = "输入关键词开始搜索".into();
     unsafe {
         reset_list(a.list, 0);
@@ -886,21 +984,24 @@ fn clear_results() {
 
 fn selection_snapshot() -> Selection {
     let a = app();
-    let rows = selected_rows();
-    let selected: HashSet<u32> = rows.iter().filter(|&&r| r < a.results.len()).map(|&r| a.results[r]).collect();
     let f = unsafe { focused_index() };
     let focus = if f >= 0 && (f as usize) < a.results.len() { Some(a.results[f as usize]) } else { None };
+    if many_selected() {
+        return Selection { clear_rows: Vec::new(), focus, selected: HashSet::new(), clear_all: true, generation: a.res_gen };
+    }
+    let rows = selected_rows(usize::MAX);
+    let selected: HashSet<u32> = rows.iter().filter(|&&r| r < a.results.len()).map(|&r| a.results[r]).collect();
     let mut clear_rows = rows;
     if f >= 0 {
         clear_rows.push(f as usize);
     }
     clear_rows.sort_unstable();
     clear_rows.dedup();
-    Selection { clear_rows, focus, selected }
+    Selection { clear_rows, focus, selected, clear_all: false, generation: a.res_gen }
 }
 
-fn restore_selection(ids: &[u32], old: &Selection) -> Vec<(usize, u32)> {
-    if old.focus.is_none() && old.selected.is_empty() {
+fn restore_selection(ids: &[u32], generation: u64, old: &Selection) -> Vec<(usize, u32)> {
+    if generation != old.generation || (old.focus.is_none() && old.selected.is_empty()) {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -931,7 +1032,11 @@ fn start_search(keep: bool) {
         clear_results();
         return;
     }
-    let selection = if keep { selection_snapshot() } else { Selection { clear_rows: Vec::new(), focus: None, selected: HashSet::new() } };
+    let selection = if keep {
+        selection_snapshot()
+    } else {
+        Selection { clear_rows: Vec::new(), focus: None, selected: HashSet::new(), clear_all: false, generation: 0 }
+    };
     let engine = a.engine.clone();
     let seqa = a.seq.clone();
     let pending = a.pending.clone();
@@ -948,10 +1053,10 @@ fn start_search(keep: bool) {
             return;
         }
         let restore = match &res {
-            Ok(h) => restore_selection(&h.ids, &selection),
+            Ok(h) => restore_selection(&h.ids, h.generation, &selection),
             Err(_) => Vec::new(),
         };
-        *pending.lock().unwrap() = Some(Pending { seq, keep, res, clear_rows: selection.clear_rows, restore });
+        *pending.lock().unwrap() = Some(Pending { seq, keep, res, clear_rows: selection.clear_rows, restore, clear_all: selection.clear_all });
         unsafe { PostMessageW(hwnd as HWND, WM_APP_RESULT, 0, 0) };
     });
 }
@@ -983,11 +1088,13 @@ fn on_result() {
             Ok(h) => {
                 a.results = h.ids;
                 a.res_gen = h.generation;
-                a.file_icons.clear();
                 let n = a.results.len();
                 if p.keep {
                     send(a.list, LVM_SETITEMCOUNT, n, (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as isize);
-                    // 只清理旧选择/焦点涉及的行；新位置已在搜索线程算好。
+                    // 只清理旧选择/焦点涉及的行；新位置已在搜索线程算好。选中太多时一次清空。
+                    if p.clear_all {
+                        set_item_state(-1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+                    }
                     for row in p.clear_rows {
                         if row < n {
                             set_item_state(row as i32, 0, LVIS_SELECTED | LVIS_FOCUSED);
@@ -1039,8 +1146,7 @@ fn on_ui_timer() {
     if c != a.last_changes {
         let visible = unsafe { IsWindowVisible(a.hwnd) != 0 && IsIconic(a.hwnd) == 0 };
         // 选中了大量条目时先不自动刷新（恢复选中状态代价大，也避免打扰操作）
-        let many_selected = unsafe { send(a.list, LVM_GETSELECTEDCOUNT, 0, 0) } > 5000;
-        if visible && !many_selected {
+        if visible && !many_selected() {
             if a.last_refresh.elapsed().as_millis() >= 1500 {
                 start_search(true);
             }
@@ -1086,21 +1192,6 @@ fn ext_icon(name: &str, dir: bool) -> i32 {
     i
 }
 
-/// exe、快捷方式等每个文件图标不同，按文件取（只针对屏幕上可见的行，结果更换时清空缓存）
-fn file_icon(id: u32, path: &str) -> i32 {
-    let a = app();
-    if let Some(&i) = a.file_icons.get(&id) {
-        return i;
-    }
-    let i = unsafe {
-        let mut sfi: SHFILEINFOW = std::mem::zeroed();
-        let r = SHGetFileInfoW(wide(path).as_ptr(), 0, &mut sfi, std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
-        if r == 0 { -1 } else { sfi.iIcon }
-    };
-    a.file_icons.insert(id, i);
-    i
-}
-
 fn on_dispinfo(di: &mut NMLVDISPINFOW) {
     let a = app();
     let row = di.item.iItem;
@@ -1111,15 +1202,17 @@ fn on_dispinfo(di: &mut NMLVDISPINFOW) {
     let stale = a.res_gen != a.engine.generation.load(SeqCst);
     let id = a.results[row as usize];
     if stale || id as usize >= ix.len() {
+        drop(ix);
         if di.item.mask & LVIF_TEXT != 0 {
             di.item.pszText = put_text("");
         }
         return;
     }
     let dir = ix.is_dir(id);
-    if di.item.mask & LVIF_TEXT != 0 {
-        let s = match di.item.iSubItem {
-            0 => ix.name(id).to_string(),
+    let name = ix.name(id).to_string();
+    let text = if di.item.mask & LVIF_TEXT != 0 {
+        Some(match di.item.iSubItem {
+            0 => name.clone(),
             1 => ix.dir_display(id),
             2 => {
                 if dir {
@@ -1130,29 +1223,133 @@ fn on_dispinfo(di: &mut NMLVDISPINFOW) {
             }
             3 => format_filetime(ix.mtime[id as usize]),
             _ => String::new(),
-        };
+        })
+    } else {
+        None
+    };
+    let want_icon = di.item.mask & LVIF_IMAGE != 0 && di.item.iSubItem == 0;
+    // exe、快捷方式等要按真实路径取图标：查过的直接用，没查过的交给后台线程，先显示扩展名图标。
+    let mut ask: Option<String> = None;
+    let mut own: Option<i32> = None;
+    if want_icon && !dir && has_own_icon(&name) {
+        let fi = &mut a.file_icons;
+        if fi.era != a.res_gen {
+            fi.cache.clear();
+            fi.pending.clear();
+            fi.era = a.res_gen;
+            fi.latest.store(fi.era, SeqCst);
+        }
+        match fi.cache.get(&id) {
+            Some(&i) => own = Some(i),
+            None if !fi.pending.contains(&id) => ask = Some(ix.full_path(id)),
+            None => {}
+        }
+    }
+    drop(ix);
+    if let Some(s) = text {
         di.item.pszText = put_text(&s);
     }
-    if di.item.mask & LVIF_IMAGE != 0 && di.item.iSubItem == 0 {
-        let name = ix.name(id);
-        let lower = name.to_ascii_lowercase();
-        let special = !dir && [".exe", ".lnk", ".ico", ".url", ".cpl", ".scr", ".msc", ".appref-ms"].iter().any(|e| lower.ends_with(e));
-        di.item.iImage = if special {
-            let p = ix.full_path(id);
-            drop(ix);
-            let i = file_icon(id, &p);
-            if i >= 0 { i } else { ext_icon(&lower, false) }
-        } else {
-            ext_icon(name, dir)
+    if want_icon {
+        di.item.iImage = match own {
+            Some(i) if i >= 0 => i,
+            _ => ext_icon(&name, dir),
         };
+    }
+    if let Some(path) = ask {
+        let era = a.file_icons.era;
+        a.file_icons.pending.insert(id);
+        file_icon_send(FileIconReq { era, id, path });
     }
 }
 
-fn selected_rows() -> Vec<usize> {
+/// 每个文件图标都可能不同的类型
+fn has_own_icon(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".exe", ".lnk", ".ico", ".url", ".cpl", ".scr", ".msc", ".appref-ms"].iter().any(|e| lower.ends_with(e))
+}
+
+fn file_icon_send(req: FileIconReq) {
+    let a = app();
+    let fi = &mut a.file_icons;
+    if fi.tx.is_none() {
+        let (tx, rx) = mpsc::channel::<FileIconReq>();
+        let done = fi.done.clone();
+        let latest = fi.latest.clone();
+        let hwnd = a.hwnd as isize;
+        let spawned = std::thread::Builder::new().name("anything-fileicon".into()).spawn(move || {
+            picture::com_init();
+            // 后进先出：快速滚动时先查当前屏幕上的行
+            let mut stack: Vec<FileIconReq> = Vec::new();
+            loop {
+                if stack.is_empty() {
+                    match rx.recv() {
+                        Ok(r) => stack.push(r),
+                        Err(_) => return,
+                    }
+                }
+                while let Ok(r) = rx.try_recv() {
+                    stack.push(r);
+                }
+                let Some(r) = stack.pop() else { continue };
+                if latest.load(SeqCst) != r.era {
+                    continue;
+                }
+                let icon = unsafe {
+                    let mut sfi: SHFILEINFOW = std::mem::zeroed();
+                    let ok = SHGetFileInfoW(wide(&r.path).as_ptr(), 0, &mut sfi, std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+                    if ok == 0 { -1 } else { sfi.iIcon }
+                };
+                let first = {
+                    let mut d = done.lock().unwrap();
+                    d.push(FileIconDone { era: r.era, id: r.id, icon });
+                    d.len() == 1
+                };
+                // 界面线程还没处理上一条通知时不重复投递，一次取走全部结果
+                if first {
+                    unsafe { PostMessageW(hwnd as HWND, WM_APP_FILEICON, 0, 0) };
+                }
+            }
+        });
+        if spawned.is_err() {
+            return;
+        }
+        fi.tx = Some(tx);
+    }
+    let _ = fi.tx.as_ref().unwrap().send(req);
+}
+
+fn on_file_icons() {
+    let a = app();
+    let got = std::mem::take(&mut *a.file_icons.done.lock().unwrap());
+    let fi = &mut a.file_icons;
+    let mut changed = false;
+    for d in got {
+        if d.era != fi.era {
+            continue;
+        }
+        fi.pending.remove(&d.id);
+        fi.cache.insert(d.id, d.icon);
+        changed |= d.icon >= 0;
+    }
+    // 缓存只增不减，看过的文件特别多时整份重来
+    if fi.cache.len() > 50_000 {
+        fi.cache.clear();
+    }
+    if changed {
+        unsafe {
+            let top = send(a.list, LVM_GETTOPINDEX, 0, 0);
+            let per = send(a.list, LVM_GETCOUNTPERPAGE, 0, 0);
+            send(a.list, LVM_REDRAWITEMS, top as usize, top + per);
+        }
+    }
+}
+
+/// 选中的行号，最多取 max 个（选中很多时逐个取要发很多消息）
+fn selected_rows(max: usize) -> Vec<usize> {
     let a = app();
     let mut v = Vec::new();
     let mut i: isize = -1;
-    loop {
+    while v.len() < max {
         i = unsafe { send(a.list, LVM_GETNEXTITEM, i as usize, LVNI_SELECTED as isize) };
         if i < 0 {
             break;
@@ -1163,9 +1360,9 @@ fn selected_rows() -> Vec<usize> {
 }
 
 /// 选中项的完整路径（没有选中时取焦点行或第一行）
-fn selected_paths(fallback_first: bool) -> Vec<String> {
+fn selected_paths(fallback_first: bool, max: usize) -> Vec<String> {
     let a = app();
-    let mut rows = selected_rows();
+    let mut rows = selected_rows(max);
     if rows.is_empty() && fallback_first && !a.results.is_empty() {
         rows.push(0);
     }
@@ -1186,29 +1383,95 @@ fn parent_dir(p: &str) -> String {
     }
 }
 
-fn open_paths(paths: &[String]) {
-    for p in paths.iter().take(16) {
-        let dir = parent_dir(p);
-        let r = unsafe { ShellExecuteW(app().hwnd, wide("open").as_ptr(), wide(p).as_ptr(), null(), wide(&dir).as_ptr(), SW_SHOWNORMAL) };
-        if (r as isize) <= 32 {
-            message_box(&format!("无法打开：\n{p}"), TITLE, MB_ICONWARNING);
-        }
+/// 打开、打开所在文件夹一次最多处理的条目数
+const MAX_OPEN: usize = 16;
+/// 复制、拖放一次最多处理的条目数。每一项都要在界面线程上解析路径，再多界面会卡很久。
+const MAX_TRANSFER: usize = 10_000;
+
+fn selected_count() -> usize {
+    unsafe { send(app().list, LVM_GETSELECTEDCOUNT, 0, 0) as usize }
+}
+
+/// 选中项太多时提示并返回 false
+fn transfer_allowed() -> bool {
+    let n = selected_count();
+    if n > MAX_TRANSFER {
+        message_box(
+            &format!("选中了 {} 项，一次最多复制或拖动 {} 项。", group_digits(n as u64), group_digits(MAX_TRANSFER as u64)),
+            TITLE,
+            MB_ICONINFORMATION,
+        );
+        return false;
+    }
+    true
+}
+
+/// 在后台线程上打开一个路径，失败且外壳没有自己提示过时返回 false。
+/// 线程随后就退出，所以要 SEE_MASK_NOASYNC。
+unsafe fn shell_open(hwnd: HWND, file: &str, dir: Option<&str>) -> bool {
+    unsafe {
+        let verb = wide("open");
+        let file = wide(file);
+        let dir = dir.map(wide);
+        let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
+        sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOASYNC;
+        sei.hwnd = hwnd;
+        sei.lpVerb = verb.as_ptr();
+        sei.lpFile = file.as_ptr();
+        sei.lpDirectory = dir.as_ref().map_or(null(), |d| d.as_ptr());
+        sei.nShow = SW_SHOWNORMAL;
+        // 失效的快捷方式等情况外壳会弹自己的对话框，用户关掉后返回 ERROR_CANCELLED，不必再提示一次
+        ShellExecuteExW(&mut sei) != 0 || GetLastError() == ERROR_CANCELLED
     }
 }
 
-fn open_folders(paths: &[String]) {
-    for p in paths.iter().take(16) {
-        unsafe {
-            let pidl = ILCreateFromPathW(wide(p).as_ptr());
-            if pidl.is_null() {
-                let dir = parent_dir(p);
-                ShellExecuteW(app().hwnd, wide("open").as_ptr(), wide(&dir).as_ptr(), null(), null(), SW_SHOWNORMAL);
-                continue;
-            }
-            SHOpenFolderAndSelectItems(pidl, 0, null(), 0);
-            ILFree(pidl);
-        }
+/// 打开文件、定位文件夹都要经外壳访问文件系统，目标在断开的网络路径上（包括指向那里的快捷方式）
+/// 会卡几十秒。每次操作单独起一个线程，界面线程不等，一次卡住也不影响下一次。
+fn shell_run(paths: &[String], folder: bool) {
+    let paths: Vec<String> = paths.iter().take(MAX_OPEN).cloned().collect();
+    if paths.is_empty() {
+        return;
     }
+    let a = app();
+    let hwnd = a.hwnd as isize;
+    let fails = a.shell_fails.clone();
+    let _ = std::thread::Builder::new().name("anything-shell".into()).spawn(move || {
+        picture::com_init();
+        let hwnd = hwnd as HWND;
+        let mut failed = Vec::new();
+        for p in paths {
+            let dir = parent_dir(&p);
+            unsafe {
+                if !folder {
+                    if !shell_open(hwnd, &p, Some(&dir)) {
+                        failed.push(p);
+                    }
+                    continue;
+                }
+                let pidl = ILCreateFromPathW(wide(&p).as_ptr());
+                if pidl.is_null() {
+                    shell_open(hwnd, &dir, None);
+                    continue;
+                }
+                SHOpenFolderAndSelectItems(pidl, 0, null(), 0);
+                ILFree(pidl);
+            }
+        }
+        if !failed.is_empty() {
+            fails.lock().unwrap().extend(failed);
+            unsafe { PostMessageW(hwnd, WM_APP_SHELLFAIL, 0, 0) };
+        }
+        unsafe { windows_sys::Win32::System::Com::CoUninitialize() };
+    });
+}
+
+fn open_paths(paths: &[String]) {
+    shell_run(paths, false);
+}
+
+fn open_folders(paths: &[String]) {
+    shell_run(paths, true);
 }
 
 fn set_clipboard_text(s: &str) {
@@ -1279,7 +1542,10 @@ fn copy_files(paths: &[String]) {
 }
 
 fn begin_drag() {
-    let paths = selected_paths(false);
+    if !transfer_allowed() {
+        return;
+    }
+    let paths = selected_paths(false, MAX_TRANSFER);
     let pdo = make_data_object(&paths);
     if pdo.is_null() {
         return;
@@ -1304,13 +1570,13 @@ fn shift_down() -> bool {
 }
 
 fn activate(folder: bool) {
-    let paths = selected_paths(true);
+    let paths = selected_paths(true, MAX_OPEN);
     if folder { open_folders(&paths) } else { open_paths(&paths) }
 }
 
 fn context_menu() {
-    let paths = selected_paths(false);
-    if paths.is_empty() {
+    // 路径等选定命令后再取，并且按命令决定取多少：弹菜单前不必为大量选中项拼路径
+    if selected_count() == 0 {
         return;
     }
     unsafe {
@@ -1331,16 +1597,26 @@ fn context_menu() {
         GetCursorPos(&mut pt);
         let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, app().hwnd, null());
         DestroyMenu(m);
-        match cmd as usize {
+        let cmd = cmd as usize;
+        let max = match cmd {
+            IDC_OPEN | IDC_FOLDER => MAX_OPEN,
+            IDC_PROPS => 1,
+            IDC_COPYPATH | IDC_COPYNAME | IDC_COPYFILE if transfer_allowed() => MAX_TRANSFER,
+            _ => return,
+        };
+        // 菜单打开期间结果可能刷新过（例如索引整体替换），取不到就什么也不做，免得清空剪贴板
+        let paths = selected_paths(false, max);
+        if paths.is_empty() {
+            return;
+        }
+        match cmd {
             IDC_OPEN => open_paths(&paths),
             IDC_FOLDER => open_folders(&paths),
             IDC_COPYPATH => set_clipboard_text(&paths.join("\r\n")),
             IDC_COPYNAME => set_clipboard_text(&file_names(&paths).join("\r\n")),
             IDC_COPYFILE => copy_files(&paths),
             IDC_PROPS => {
-                if let Some(p) = paths.first() {
-                    SHObjectProperties(app().hwnd, SHOP_FILEPATH as u32, wide(p).as_ptr(), null());
-                }
+                SHObjectProperties(app().hwnd, SHOP_FILEPATH as u32, wide(&paths[0]).as_ptr(), null());
             }
             _ => {}
         }
@@ -1423,8 +1699,16 @@ fn on_notify(h: &NMHDR, lp: LPARAM) -> LRESULT {
             LVN_KEYDOWN => {
                 let k = (*(lp as *const NMLVKEYDOWN)).wVKey;
                 match k {
-                    VK_C if ctrl_down() && shift_down() => copy_files(&selected_paths(false)),
-                    VK_C if ctrl_down() => set_clipboard_text(&selected_paths(false).join("\r\n")),
+                    VK_C if ctrl_down() && shift_down() => {
+                        if transfer_allowed() {
+                            copy_files(&selected_paths(false, MAX_TRANSFER));
+                        }
+                    }
+                    VK_C if ctrl_down() => {
+                        if transfer_allowed() {
+                            set_clipboard_text(&selected_paths(false, MAX_TRANSFER).join("\r\n"));
+                        }
+                    }
                     VK_A if ctrl_down() => set_item_state(-1, LVIS_SELECTED, LVIS_SELECTED),
                     VK_ESCAPE | VK_BACK => {
                         SetFocus(a.edit);
@@ -1587,6 +1871,8 @@ fn pv_clear() {
             a.pv.icon = null_mut();
         }
     }
+    a.pv.icon_seq += 1;
+    a.pv.icon_latest.store(a.pv.icon_seq, SeqCst);
 }
 
 fn pv_schedule(ms: u32) {
@@ -1689,7 +1975,10 @@ fn pv_update() {
             }
         }
         if let Some(t) = t.as_ref().filter(|t| !t.image) {
-            a.pv.icon = big_icon(&t.path, t.dir);
+            a.pv.icon_seq += 1;
+            let seq = a.pv.icon_seq;
+            a.pv.icon_latest.store(seq, SeqCst);
+            icon_send(IconReq { seq, path: t.path.clone(), dir: t.dir });
         }
         unsafe { InvalidateRect(a.pv.hwnd, null(), 0) };
     }
@@ -1764,6 +2053,65 @@ fn pv_send(req: PvReq) {
         a.pv.tx = Some(tx);
     }
     let _ = a.pv.tx.as_ref().unwrap().send(req);
+}
+
+fn icon_send(req: IconReq) {
+    let a = app();
+    if a.pv.icon_tx.is_none() {
+        let (tx, rx) = mpsc::channel::<IconReq>();
+        let done = a.pv.icon_done.clone();
+        let latest = a.pv.icon_latest.clone();
+        let hwnd = a.hwnd as isize;
+        let spawned = std::thread::Builder::new().name("anything-icon".into()).spawn(move || {
+            picture::com_init();
+            while let Ok(mut r) = rx.recv() {
+                while let Ok(n) = rx.try_recv() {
+                    r = n;
+                }
+                if latest.load(SeqCst) != r.seq {
+                    continue;
+                }
+                let icon = big_icon(&r.path, r.dir);
+                if latest.load(SeqCst) != r.seq {
+                    if !icon.is_null() {
+                        unsafe { DestroyIcon(icon) };
+                    }
+                    continue;
+                }
+                // 界面线程还没取走的旧图标要销毁，否则直接覆盖会泄漏句柄
+                let old = done.lock().unwrap().replace(IconDone { seq: r.seq, icon: SendIcon(icon) });
+                if let Some(old) = old
+                    && !old.icon.0.is_null()
+                {
+                    unsafe { DestroyIcon(old.icon.0) };
+                }
+                unsafe { PostMessageW(hwnd as HWND, WM_APP_ICON, 0, 0) };
+            }
+        });
+        if spawned.is_err() {
+            return;
+        }
+        a.pv.icon_tx = Some(tx);
+    }
+    let _ = a.pv.icon_tx.as_ref().unwrap().send(req);
+}
+
+fn pv_on_icon() {
+    let a = app();
+    let Some(d) = a.pv.icon_done.lock().unwrap().take() else { return };
+    if d.seq != a.pv.icon_seq || !a.pv.on {
+        if !d.icon.0.is_null() {
+            unsafe { DestroyIcon(d.icon.0) };
+        }
+        return;
+    }
+    unsafe {
+        if !a.pv.icon.is_null() {
+            DestroyIcon(a.pv.icon);
+        }
+        a.pv.icon = d.icon.0;
+        InvalidateRect(a.pv.hwnd, null(), 0);
+    }
 }
 
 fn pv_on_done() {
@@ -2170,7 +2518,9 @@ fn show_main() {
         // 普通重新唤出通常意味着开始下一次搜索；全选旧词，直接输入即可替换。
         send(a.edit, EM_SETSEL, 0, -1);
     }
-    if a.refresh_wanted {
+    // 选中太多时继续推迟（选中变少后定时器会补上），除非索引已整体替换、旧结果已显示不出来
+    let stale = a.res_gen != a.engine.generation.load(SeqCst);
+    if a.refresh_wanted && (stale || !many_selected()) {
         start_search(true);
     }
 }

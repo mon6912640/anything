@@ -28,6 +28,15 @@ use crate::util::{fold, from_wide, long_path, pinyin_initials, wide};
 
 const TAG_MOUNT_POINT: u32 = 0xA000_0003;
 const TAG_SYMLINK: u32 = 0xA000_000C;
+const TAG_DFS: u32 = 0x8000_000A;
+const TAG_DFSR: u32 = 0x8000_0012;
+const TAG_NFS: u32 = 0x8000_0014;
+const TAG_LX_SYMLINK: u32 = 0xA000_001D;
+
+/// 会把目录指到别处的重解析点。云盘占位符不在这里，那些目录要继续走进去。
+fn is_link_dir(tag: u32) -> bool {
+    matches!(tag, TAG_MOUNT_POINT | TAG_SYMLINK | TAG_DFS | TAG_DFSR | TAG_NFS | TAG_LX_SYMLINK)
+}
 
 pub struct Raw {
     pub name: String,
@@ -43,11 +52,10 @@ impl Raw {
     }
 }
 
-/// 目录是否应当递归进入：跳过符号链接和挂载点（防止循环），
+/// 目录是否应当递归进入：跳过会指向别处的重解析点（防止绕圈），
 /// OneDrive 等云文件占位符仍然进入。
 pub fn should_recurse(attr: u32, tag: u32) -> bool {
-    attr & FILE_ATTRIBUTE_DIRECTORY != 0
-        && !(attr & FILE_ATTRIBUTE_REPARSE_POINT != 0 && (tag == TAG_MOUNT_POINT || tag == TAG_SYMLINK))
+    attr & FILE_ATTRIBUTE_DIRECTORY != 0 && !(attr & FILE_ATTRIBUTE_REPARSE_POINT != 0 && is_link_dir(tag))
 }
 
 thread_local! {
@@ -350,5 +358,24 @@ pub fn insert_subtree(ix: &mut Index, root_id: u32, subs: Vec<SubEntry>) {
             None => ix.push(&e.name, &e.folded, e.py.as_deref(), parent, e.flags, e.size, e.mtime),
         };
         ids.push(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_reparse_points_are_not_entered_cloud_placeholders_are() {
+        let dir = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+        assert!(!should_recurse(dir, 0xA000_0003), "挂载点 / 目录联接");
+        assert!(!should_recurse(dir, 0xA000_000C), "NTFS 符号链接");
+        assert!(!should_recurse(dir, 0x8000_000A), "DFS");
+        assert!(!should_recurse(dir, 0x8000_0012), "DFSR");
+        assert!(!should_recurse(dir, 0x8000_0014), "NFS");
+        assert!(!should_recurse(dir, 0xA000_001D), "WSL 符号链接");
+        assert!(should_recurse(dir, 0x9000_001A), "云盘占位符");
+        assert!(should_recurse(dir, 0x8000_0021), "OneDrive");
+        assert!(should_recurse(FILE_ATTRIBUTE_DIRECTORY, 0), "普通目录");
     }
 }
