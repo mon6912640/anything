@@ -629,7 +629,74 @@ fn collect_ordered(ids: &mut Vec<u32>, order: &[u32]) {
 }
 
 /// 结果排序
+fn path_components(ix: &Index, id: u32, chain: &mut Vec<u32>) {
+    chain.clear();
+    let mut parent = ix.parent[id as usize];
+    while parent != NONE && chain.len() < 4096 {
+        chain.push(parent);
+        parent = ix.parent[parent as usize];
+    }
+}
+
+fn compare_paths(ix: &Index, a: u32, b: u32, chains: &mut (Vec<u32>, Vec<u32>)) -> std::cmp::Ordering {
+    path_components(ix, a, &mut chains.0);
+    path_components(ix, b, &mut chains.1);
+    for (&left, &right) in chains.0.iter().rev().zip(chains.1.iter().rev()) {
+        let order = ix.folded_name(left).cmp(ix.folded_name(right));
+        if order != std::cmp::Ordering::Equal {
+            return order;
+        }
+    }
+    chains.0.len().cmp(&chains.1.len())
+        .then_with(|| ix.folded_name(a).cmp(ix.folded_name(b)))
+        .then(a.cmp(&b))
+}
+
 pub fn sort(ix: &Index, ids: &mut Vec<u32>, col: SortCol, desc: bool) {
+    if matches!(col, SortCol::Name | SortCol::Path) && ids.len() > 1 {
+        let rank = if col == SortCol::Name { &ix.rank_name } else { &ix.rank_path };
+        let ranked = rank.len() as u32;
+        if rank.len() < ix.len() && ids.iter().any(|&id| id >= ranked) {
+            // 旧条目的名次仍有效，并行排序后再与少量实时新增项归并。
+            let mut ranked_keys: Vec<u64> = ids
+                .par_iter()
+                .filter(|&&id| id < ranked)
+                .map(|&id| ((rank[id as usize] as u64) << 32) | id as u64)
+                .collect();
+            ranked_keys.par_sort_unstable();
+            let mut new_ids: Vec<u32> = ids.iter().copied().filter(|&id| id >= ranked).collect();
+            let mut chains = (Vec::new(), Vec::new());
+            new_ids.sort_unstable_by(|&a, &b| match col {
+                SortCol::Name => ix.folded_name(a).cmp(ix.folded_name(b)).then(a.cmp(&b)),
+                SortCol::Path => compare_paths(ix, a, b, &mut chains),
+                _ => unreachable!(),
+            });
+
+            ids.clear();
+            let (mut old, mut new) = (0, 0);
+            while old < ranked_keys.len() && new < new_ids.len() {
+                let old_id = ranked_keys[old] as u32;
+                let order = match col {
+                    SortCol::Name => ix.folded_name(old_id).cmp(ix.folded_name(new_ids[new])).then(old_id.cmp(&new_ids[new])),
+                    SortCol::Path => compare_paths(ix, old_id, new_ids[new], &mut chains),
+                    _ => unreachable!(),
+                };
+                if order == std::cmp::Ordering::Less {
+                    ids.push(old_id);
+                    old += 1;
+                } else {
+                    ids.push(new_ids[new]);
+                    new += 1;
+                }
+            }
+            ids.extend(ranked_keys[old..].iter().map(|key| *key as u32));
+            ids.extend_from_slice(&new_ids[new..]);
+            if desc {
+                ids.reverse();
+            }
+            return;
+        }
+    }
     if ids.len() > 1 {
         match col {
             SortCol::None => {}
@@ -638,25 +705,12 @@ pub fn sort(ix: &Index, ids: &mut Vec<u32>, col: SortCol, desc: bool) {
                 let order = if col == SortCol::Name { ix.name_order() } else { ix.path_order() };
                 if let Some(order) = order.filter(|o| prefer_ordered_view(o.len(), ids.len())) {
                     collect_ordered(ids, order);
-                } else if rank.is_empty() {
-                    // 名次还没算好（刚建完索引）：直接比较名字
-                    ids.par_sort_unstable_by(|&a, &b| ix.folded_name(a).cmp(ix.folded_name(b)).then(a.cmp(&b)));
                 } else {
-                    let rl = rank.len() as u32;
-                    let mut keyed: Vec<u64> = ids
-                        .par_iter()
-                        .map(|&i| {
-                            let r = if i < rl { rank[i as usize] } else { u32::MAX };
-                            ((r as u64) << 32) | i as u64
-                        })
-                        .collect();
+                    let mut keyed: Vec<u64> = ids.par_iter().map(|&i| ((rank[i as usize] as u64) << 32) | i as u64).collect();
                     keyed.par_sort_unstable();
-                    let tail = keyed.partition_point(|&k| (k >> 32) as u32 != u32::MAX);
                     for (d, k) in ids.iter_mut().zip(keyed.iter()) {
                         *d = *k as u32;
                     }
-                    // 尚未排名的新条目按名字排在末尾
-                    ids[tail..].sort_unstable_by(|&a, &b| ix.folded_name(a).cmp(ix.folded_name(b)));
                 }
             }
             SortCol::Size | SortCol::Date => {
@@ -749,20 +803,43 @@ mod tests {
     }
 
     #[test]
-    fn stale_ordered_view_falls_back_to_partial_rank_sort() {
+    fn live_additions_match_rebuilt_ranks() {
         let mut ix = populated_index();
-        let name = "aaa-new.txt";
-        ix.push(name, &fold(name), None, 0, 0, 0, 0);
+        let existing = ix.len() as u32;
+        let mut added = Vec::new();
+        for (parent, name) in [(0, "aaa-new.txt"), (2, "File0123-1.txt"), (1, "ZZZ"), (3, "file0123-1.txt")] {
+            added.push(ix.push(name, &fold(name), None, parent, 0, 0, 0));
+        }
         assert!(ix.name_order().is_none());
         assert!(ix.path_order().is_none());
-        let ids: Vec<u32> = (0..ix.len() as u32).rev().collect();
-        for col in [SortCol::Name, SortCol::Path] {
-            let mut expected = ids.clone();
-            legacy_rank_sort(&ix, &mut expected, col, false);
-            let mut actual = ids.clone();
-            sort(&ix, &mut actual, col, false);
-            assert_eq!(actual, expected, "新增条目回退排序不一致：{col:?}");
+        let (names, paths) = ix.compute_ranks();
+        let existing_only: Vec<_> = (0..existing).rev().collect();
+        let all: Vec<_> = (0..ix.len() as u32).rev().collect();
+        let subset = vec![added[0], 19, added[1], 2, 0, added[2]];
+        for ids in [existing_only, all, subset, added] {
+            for (col, rank) in [(SortCol::Name, &names), (SortCol::Path, &paths)] {
+                let mut expected = ids.clone();
+                expected.sort_unstable_by_key(|&id| rank[id as usize]);
+                for desc in [false, true] {
+                    let mut actual = ids.clone();
+                    sort(&ix, &mut actual, col, desc);
+                    assert_eq!(actual, expected, "{col:?} desc={desc}");
+                    expected.reverse();
+                }
+            }
         }
+    }
+
+    #[test]
+    fn path_sort_before_ranking_uses_parent_then_name() {
+        let mut ix = Index::new();
+        let root = ix.push("C:", b"c:", None, NONE, F_DIR, 0, 0);
+        let dir = ix.push("dir", b"dir", None, root, F_DIR, 0, 0);
+        let first = ix.push("z", b"z", None, root, 0, 0, 0);
+        let last = ix.push("a", b"a", None, dir, 0, 0, 0);
+        let mut ids = vec![last, first, dir, root];
+        sort(&ix, &mut ids, SortCol::Path, false);
+        assert_eq!(ids, [root, dir, first, last]);
     }
 
     #[test]

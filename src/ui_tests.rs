@@ -655,19 +655,33 @@ fn executable_large_index_search_clear_stress() {
     }
     let files: usize = std::env::var("ANYTHING_UI_STRESS_ITEMS").ok().and_then(|s| s.parse().ok()).unwrap_or(1_000_000);
     assert!(files >= 10_000);
-    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/ui-validation").join(format!("stress-{}", std::process::id()));
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("ui-validation")
+        .join(format!("stress-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
     std::fs::create_dir_all(&data).unwrap();
-    std::fs::write(data.join("settings.ini"), "roots=X:\\anything-synthetic-not-real\nexcludes=\nhotkey=Ctrl+Alt+Shift+F11\nrescan_on_start=0\nthreads=2\npinyin=0\n").unwrap();
+    let root_path = data.join("watched");
+    std::fs::create_dir_all(&root_path).unwrap();
+    std::fs::write(data.join("settings.ini"), format!("roots={}\nexcludes=\nhotkey=Ctrl+Alt+Shift+F11\nrescan_on_start=0\nthreads=2\npinyin=0\n", root_path.display())).unwrap();
 
     const DIRS: usize = 244;
     let started = Instant::now();
-    let mut ix = Index::with_capacity(files + DIRS + 1, files * 24);
-    let root = ix.push_nomap("Z:", b"z:", None, NONE, F_DIR, 0, 0);
+    let mut ix = Index::with_capacity(files + DIRS + 5, files * 24);
+    let root_name = root_path.to_string_lossy();
+    let root = ix.push_nomap(&root_name, &anything::util::fold(&root_name), None, NONE, F_DIR, 0, 0);
     let mut dirs = Vec::new();
     for d in 0..DIRS {
         let name = format!("dir{d:04}");
         dirs.push(ix.push_nomap(&name, name.as_bytes(), None, root, F_DIR, 0, 0));
+    }
+    for name in ["m-order-dir", "z-order-dir"] {
+        let dir_path = root_path.join(name);
+        std::fs::create_dir(&dir_path).unwrap();
+        let dir = ix.push_nomap(name, &anything::util::fold(name), None, root, F_DIR, 0, 0);
+        let file = "order-probe.txt";
+        std::fs::write(dir_path.join(file), b"x").unwrap();
+        ix.push_nomap(file, &anything::util::fold(file), None, dir, 0, 1, 1);
     }
     for i in 0..files {
         let stem = if i % 10 == 0 { "document" } else { "file" };
@@ -688,13 +702,27 @@ fn executable_large_index_search_clear_stress() {
     });
     let (mut edit, mut list) = controls(window);
     let ae = std::path::Path::new(&executable).parent().unwrap().join("ae.exe");
+    let cli = |args: &[&str]| {
+        let output = Command::new(&ae).args(args).env("ANYTHING_DATA_DIR", &data).output().unwrap();
+        assert!(output.status.success(), "ae failed: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
     let status = format!("已索引 {} 个对象", anything::util::group_digits(total as u64));
     wait_until(|| {
         let out = Command::new(&ae).arg("-status").env("ANYTHING_DATA_DIR", &data).output().unwrap();
         String::from_utf8_lossy(&out.stdout).contains(&status)
     });
-    // 启动排名在后台计算；留出时间后覆盖有序视图路径，回退路径由单元测试覆盖。
+    let status_after_live = format!("已索引 {} 个对象", anything::util::group_digits(total as u64 + 1));
+    // 等待初始排序名次建立，之后测试实时目录移动对路径顺序的影响。
     std::thread::sleep(Duration::from_millis(500));
+
+    let initial_path = cli(&["-s", "path", "-n", "1", "order-probe"]);
+    assert!(initial_path.trim_end().ends_with("m-order-dir\\order-probe.txt"), "initial path order: {initial_path:?}");
+    std::fs::rename(root_path.join("z-order-dir"), root_path.join("a-order-dir")).unwrap();
+    wait_until(|| cli(&["-s", "path", "-n", "1", "order-probe"]).trim_end().ends_with("a-order-dir\\order-probe.txt"));
+
+    std::fs::write(root_path.join("a-live.txt"), b"x").unwrap();
+    wait_until(|| cli(&["-name", "-sort", "name", "-n", "1", "txt"]).trim() == "a-live.txt");
 
     for (query, expected) in [("file", files * 9 / 10), ("document", files / 10), ("file", files * 9 / 10)] {
         let search_ms = {
@@ -733,7 +761,7 @@ fn executable_large_index_search_clear_stress() {
     (edit, list) = controls(window);
     wait_until(|| {
         let out = Command::new(&ae).arg("-status").env("ANYTHING_DATA_DIR", &data).output().unwrap();
-        String::from_utf8_lossy(&out.stdout).contains(&status)
+        String::from_utf8_lossy(&out.stdout).contains(&status_after_live)
     });
     std::thread::sleep(Duration::from_millis(500));
     replace_text(edit, "file");

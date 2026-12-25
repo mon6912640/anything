@@ -142,6 +142,10 @@ impl Index {
     }
 
     pub fn push(&mut self, name: &str, folded: &[u8], py: Option<&[u8]>, parent: u32, flags: u8, size: u64, mtime: u64) -> u32 {
+        if flags & F_DIR != 0 {
+            // 新增目录可能移动其他路径的名次，直到重建时按当前父子关系逐项比较。
+            self.rank_path.clear();
+        }
         let id = self.push_nomap(name, folded, py, parent, flags, size, mtime);
         self.table_insert(key_hash(parent, folded), id);
         id

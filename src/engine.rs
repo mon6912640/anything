@@ -756,6 +756,43 @@ mod tests {
     }
 
     #[test]
+    fn live_renames_and_moves_sort_like_a_fresh_index() {
+        let cfg = Config::default();
+        let mut ix = Index::new();
+        let root = ix.push("C:", b"c:", None, NONE, F_DIR, 0, 0);
+        let mid = ix.push("m", b"m", None, root, F_DIR, 0, 0);
+        let old = ix.push("z", b"z", None, root, F_DIR, 0, 0);
+        let nested = ix.push("sub", b"sub", None, old, F_DIR, 0, 0);
+        let middle = ix.push("m.txt", b"m.txt", None, mid, 0, 1, 1);
+        let direct = ix.push("d.txt", b"d.txt", None, old, 0, 1, 1);
+        let deep = ix.push("s.txt", b"s.txt", None, nested, 0, 1, 1);
+        let (names, paths) = ix.compute_ranks();
+        ix.set_ranks(names, paths);
+        let rename = |ix: &mut Index, old: &str, new: &str| {
+            let events = [Ev::Ren { root: Arc::from("C:"), old: old.into(), new: new.into(), info: None }];
+            let prepared = preload(ix, &events, &cfg);
+            apply(ix, &events, &cfg, prepared);
+        };
+        let check = |ix: &Index, col, expected: &[u32]| {
+            let q = Query::parse("file:", false).unwrap();
+            let mut ids = query::search(ix, &q, &|| false).unwrap();
+            query::sort(ix, &mut ids, col, false);
+            assert_eq!(ids, expected);
+            query::sort(ix, &mut ids, col, true);
+            assert!(ids.iter().eq(expected.iter().rev()));
+        };
+
+        rename(&mut ix, "z", "a");
+        check(&ix, SortCol::Path, &[direct, deep, middle]);
+        rename(&mut ix, "a", r"m\z");
+        check(&ix, SortCol::Path, &[middle, direct, deep]);
+        rename(&mut ix, r"m\m.txt", r"m\a.txt");
+        let renamed = ix.lookup(mid, b"a.txt").unwrap();
+        check(&ix, SortCol::Name, &[renamed, direct, deep]);
+        check(&ix, SortCol::Path, &[renamed, direct, deep]);
+    }
+
+    #[test]
     fn rename_and_fat_add_scan_outside_write_lock() {
         let root_path = std::env::temp_dir().join(format!("anything-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root_path);
