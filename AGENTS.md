@@ -9,6 +9,7 @@ Windows 本地文件名极速搜索工具（类 Everything）：Rust + 原生 Wi
 1. **搜索快、内存省**：热路径零多余分配，能用连续字节缓冲区 / 列式数据解决就不套 HashMap 大对象。
 2. **界面线程绝不阻塞**：磁盘遍历、索引保存/序列化、图片解码、图标提取、重扫或重建监视都不能在 UI 线程同步等待。近期多个修复（0.3.2～0.3.5）都围绕“不卡 UI”和“大结果排序正确”，改动时不得回退这些性质。
 3. **无需管理员、不污染用户数据**：不写 HKLM，不改系统全局设置；测试和调试不得覆盖用户真实的 `settings.ini` 或 `index.bin`。
+4. **不擅自改版本号或发版**：用户没有明确说要发布新版本，绝不修改 `Cargo.toml` 的 `version`（含 `Cargo.lock` 对应版本）、不打包发布 zip、不以发布新版本名义提交或打 tag。版本号改动和正式发布必须先征得用户明确同意。
 
 ## 临时文件统一放在 `.local/`
 
@@ -55,7 +56,6 @@ cargo test --bin anything -- --ignored
 - `anything-bench` 用法：`scan [根目录...] | live | stress [条目数] | pic <图片...> [宽 高] [输出.bmp]`。自定义输出文件写到 `.local/` 下。
 - 便携打包：`powershell -ExecutionPolicy Bypass -File build-dist.ps1`，产出 `dist\anything-<版本>-portable.zip`。
 - 发布包只含 `anything.exe`、`ae.exe`、`README.md`、空文件 `portable.flag`。**绝不能打入用户数据**：`settings.ini`、`settings.ini.bak`、`index.bin`、`ui.ini`（脚本内有强制检查）。
-- 版本号改动和正式发布先征得用户确认，不要顺手改 `Cargo.toml` 的 `version` 或发 zip。
 
 ## 数据目录与单实例（测试隔离必看）
 
