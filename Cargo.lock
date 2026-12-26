@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "anything"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "memchr",
  "pinyin",
