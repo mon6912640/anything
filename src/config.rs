@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::util::{fold, wide};
+use crate::util::{fold, fold_into, wide};
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 
 const DRIVE_FIXED: u32 = 3;
@@ -229,19 +229,33 @@ impl Config {
 
     /// 扫描时判断子目录是否排除（父目录已检查过，只需看自身）
     pub fn is_excluded_dir(&self, full_path: &str, folded_name: &[u8]) -> bool {
+        let mut f = Vec::with_capacity(full_path.len());
+        self.is_excluded_dir_buf(full_path, folded_name, &mut f)
+    }
+
+    pub(crate) fn is_excluded_dir_buf(&self, full_path: &str, folded_name: &[u8], f: &mut Vec<u8>) -> bool {
         if self.ex_names.contains(folded_name) {
             return true;
         }
         if self.ex_paths.is_empty() {
             return false;
         }
-        let f = fold(full_path);
-        self.ex_paths.iter().any(|ex| f == *ex)
+        f.clear();
+        fold_into(full_path, f);
+        self.ex_paths.iter().any(|ex| f.as_slice() == *ex)
     }
 
     /// 实时监视目录变化时，排除整个目录及其子项
     pub fn is_excluded_path(&self, full_path: &str) -> bool {
-        let f = fold(full_path);
+        let mut f = Vec::with_capacity(full_path.len());
+        self.is_excluded_path_buf(full_path, &mut f)
+    }
+
+    /// 与 is_excluded_path 完全等价，但复用调用方给的缓冲，热路径不重复分配
+    pub(crate) fn is_excluded_path_buf(&self, full_path: &str, f: &mut Vec<u8>) -> bool {
+        f.clear();
+        fold_into(full_path, f);
+        let f = f.as_slice();
         if self.ex_paths.iter().any(|ex| f.starts_with(ex) && (f.len() == ex.len() || f[ex.len()] == b'\\')) {
             return true;
         }

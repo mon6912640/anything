@@ -272,6 +272,19 @@ impl Index {
         Some(cur)
     }
 
+    /// 与 resolve 相同的语义，接收已折叠的 root 和相对目录（调用方复用折叠缓冲，避免逐组件分配）
+    pub fn resolve_folded(&self, root_folded: &[u8], rel_dir_folded: &[u8]) -> Option<u32> {
+        let mut cur = self.lookup(NONE, root_folded)?;
+        for comp in rel_dir_folded.split(|&b| b == b'\\').filter(|c| !c.is_empty()) {
+            let c = self.lookup(cur, comp)?;
+            if !self.is_dir(c) {
+                return None;
+            }
+            cur = c;
+        }
+        Some(cur)
+    }
+
     /// 目录改名/移动后，把它的直接子项挂到新条目下；子树内老条目的完整路径都会变化，记入路径脏位。
     pub fn repoint_children(&mut self, old: u32, new: u32) {
         self.mark_subtree_path_dirty(old);
@@ -866,6 +879,24 @@ mod tests {
             let want = legacy_compute_ranks(&ix);
             assert_eq!(got.0, want.0, "rank_name 不一致 seed={seed}");
             assert_eq!(got.1, want.1, "rank_path 不一致 seed={seed}");
+        }
+    }
+
+    #[test]
+    fn resolve_folded_matches_resolve_on_random_paths() {
+        let mut ix = Index::new();
+        let r1 = ix.push("C:\\Root", &fold("C:\\Root"), None, NONE, F_DIR, 0, 0);
+        let a = ix.push("Alpha", b"alpha", None, r1, F_DIR, 0, 0);
+        let b = ix.push("Beta 目录", &fold("Beta 目录"), None, a, F_DIR, 0, 0);
+        ix.push("文件.txt", &fold("文件.txt"), None, b, 0, 1, 1);
+        ix.rebuild_map();
+        let paths = ["", "Alpha", "Alpha\\", "\\Alpha\\\\Beta 目录\\\\", "Alpha\\文件.txt", "alpha\\beta 目录", "Alpha\\missing\\deep"];
+        for p in paths {
+            assert_eq!(
+                ix.resolve("C:\\Root", p),
+                ix.resolve_folded(&fold("C:\\Root"), &fold(p)),
+                "resolve_folded 不一致 p={p:?}"
+            );
         }
     }
 }

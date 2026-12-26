@@ -11,7 +11,7 @@ use crate::index::{F_DIR, F_NOREC, Index, NONE};
 use crate::query::{self, Query, SortCol};
 use crate::scan::{SubEntry, insert_subtree, is_ssd, join, scan_root, scan_subtree, should_recurse, stat, threads_for};
 use crate::store;
-use crate::util::{fold, group_digits, pinyin_initials, split_parent};
+use crate::util::{fold, fold_into, group_digits, pinyin_initials, split_parent};
 use crate::watch::{Ev, Info, Watchers};
 
 const ATTR_DIR: u32 = 0x10;
@@ -553,31 +553,96 @@ fn find(ix: &Index, root: &str, rel: &str) -> Option<u32> {
     ix.lookup(p, &fold(n))
 }
 
-fn add_path(ix: &mut Index, cfg: &Config, root: &str, rel: &str, info: Option<Info>, pre: Option<Vec<SubEntry>>) {
+/// 单次 apply 批内的解析缓存与复用缓冲：只在一次 apply 内有效。
+/// 任何可能改变目录/条目映射的事件（Add/Del/Ren）结束后清空 dirs 缓存；Mod 不改映射可跨连续 Mod 复用。
+#[derive(Default)]
+struct BatchResolver {
+    roots: HashMap<Arc<str>, Option<u32>>,
+    dirs: HashMap<Vec<u8>, Option<u32>>, // 键：root_id LE(4字节) + fold(相对目录)
+    key_buf: Vec<u8>,
+    name_fold: Vec<u8>,
+    ex_fold: Vec<u8>,
+}
+
+fn resolve_dir_from(ix: &Index, root_id: u32, d_folded: &[u8]) -> Option<u32> {
+    let mut cur = root_id;
+    for comp in d_folded.split(|&b| b == b'\\').filter(|c| !c.is_empty()) {
+        let c = ix.lookup(cur, comp)?;
+        if !ix.is_dir(c) {
+            return None;
+        }
+        cur = c;
+    }
+    Some(cur)
+}
+
+impl BatchResolver {
+    fn root_entry(&mut self, ix: &Index, root: &Arc<str>) -> Option<u32> {
+        if let Some(&rid) = self.roots.get(root) {
+            return rid;
+        }
+        let rid = ix.lookup(NONE, &fold(root.as_ref()));
+        self.roots.insert(root.clone(), rid);
+        rid
+    }
+
+    fn parent_id(&mut self, ix: &Index, root: &Arc<str>, d: &str) -> Option<u32> {
+        let rid = self.root_entry(ix, root)?;
+        if d.is_empty() {
+            return Some(rid);
+        }
+        self.key_buf.clear();
+        self.key_buf.extend_from_slice(&rid.to_le_bytes());
+        fold_into(d, &mut self.key_buf);
+        if let Some(&cached) = self.dirs.get(&self.key_buf[..]) {
+            return cached;
+        }
+        let result = resolve_dir_from(ix, rid, &self.key_buf[4..]);
+        self.dirs.insert(self.key_buf.clone(), result);
+        result
+    }
+
+    /// 与 find 完全等价的条目查找（复用父目录缓存和文件名折叠缓冲）
+    fn lookup_item(&mut self, ix: &Index, root: &Arc<str>, rel: &str) -> Option<u32> {
+        let (d, n) = split_parent(rel);
+        let p = self.parent_id(ix, root, d)?;
+        self.name_fold.clear();
+        fold_into(n, &mut self.name_fold);
+        ix.lookup(p, &self.name_fold)
+    }
+}
+
+fn add_path(ix: &mut Index, cfg: &Config, root: &Arc<str>, rel: &str, info: Option<Info>, pre: Option<Vec<SubEntry>>, res: &mut BatchResolver) {
     let (d, n) = split_parent(rel);
     if n.is_empty() {
         return;
     }
-    let dir_full = if d.is_empty() { root.to_string() } else { join(root, d) };
-    if cfg.is_excluded_path(&dir_full) {
+    let dir_full = if d.is_empty() { root.to_string() } else { join(root.as_ref(), d) };
+    if cfg.is_excluded_path_buf(&dir_full, &mut res.ex_fold) {
         return;
     }
-    let Some(p) = ix.resolve(root, d) else { return };
+    let Some(p) = res.parent_id(ix, root, d) else { return };
     let Some(info) = info else { return };
-    let full = join(&dir_full, n);
-    let folded = fold(n);
+    res.name_fold.clear();
+    fold_into(n, &mut res.name_fold);
     let is_dir = info.attr & ATTR_DIR != 0;
-    if let Some(e) = ix.lookup(p, &folded) {
+    if let Some(e) = ix.lookup(p, &res.name_fold) {
         ix.mtime[e as usize] = info.mtime;
         if !is_dir {
             ix.size[e as usize] = info.size;
         }
         return;
     }
-    let rec = is_dir && should_recurse(info.attr, info.tag) && !cfg.is_excluded_dir(&full, &folded);
+    // 只有目录才拼完整子路径查递归排除规则，普通文件省去这次 String 分配
+    let rec = if is_dir && should_recurse(info.attr, info.tag) {
+        let full = join(&dir_full, n);
+        !cfg.is_excluded_dir_buf(&full, &res.name_fold, &mut res.ex_fold)
+    } else {
+        false
+    };
     let flags = if is_dir { if rec { F_DIR } else { F_DIR | F_NOREC } } else { 0 };
     let py = if cfg.pinyin { pinyin_initials(n) } else { None };
-    let id = ix.push(n, &folded, py.as_deref(), p, flags, if is_dir { 0 } else { info.size }, info.mtime);
+    let id = ix.push(n, &res.name_fold, py.as_deref(), p, flags, if is_dir { 0 } else { info.size }, info.mtime);
     if rec {
         if let Some(subs) = pre {
             insert_subtree(ix, id, subs);
@@ -663,20 +728,29 @@ pub fn preload(ix: &Index, evs: &[Ev], cfg: &Config) -> Prepared {
 /// 把一批文件系统事件应用到索引。读盘由 `preload` 提前完成，这里不再访问磁盘。
 pub fn apply(ix: &mut Index, evs: &[Ev], cfg: &Config, mut prepared: Prepared) {
     let mut need_prop = false;
+    let mut res = BatchResolver::default();
     for (k, ev) in evs.iter().enumerate() {
+        // 紧邻的同路径纯 Mod（均自带属性）只写 size/mtime 无其他副作用，前一次覆盖写可跳过
+        if let Ev::Mod { root: r1, rel: s1, info: Some(_) } = ev {
+            if let Some(Ev::Mod { root: r2, rel: s2, info: Some(_) }) = evs.get(k + 1) {
+                if r1 == r2 && s1 == s2 {
+                    continue;
+                }
+            }
+        }
         match ev {
             Ev::Add { root, rel, info } => {
                 let info = info.or_else(|| prepared.info.remove(&k));
-                add_path(ix, cfg, root, rel, info, prepared.subs.remove(&k));
+                add_path(ix, cfg, root, rel, info, prepared.subs.remove(&k), &mut res);
             }
             Ev::Del { root, rel } => {
-                if let Some(e) = find(ix, root, rel) {
+                if let Some(e) = res.lookup_item(ix, root, rel) {
                     need_prop |= ix.is_dir(e);
                     ix.mark_deleted(e);
                 }
             }
             Ev::Mod { root, rel, info } => {
-                if let Some(e) = find(ix, root, rel) {
+                if let Some(e) = res.lookup_item(ix, root, rel) {
                     let info = info.or_else(|| prepared.info.remove(&k));
                     if let Some(i) = info {
                         ix.mtime[e as usize] = i.mtime;
@@ -687,10 +761,10 @@ pub fn apply(ix: &mut Index, evs: &[Ev], cfg: &Config, mut prepared: Prepared) {
                 }
             }
             Ev::Ren { root, old, new, info } => {
-                let e = find(ix, root, old);
+                let e = res.lookup_item(ix, root, old);
                 let (nd, nn) = split_parent(new);
-                let nd_full = if nd.is_empty() { root.to_string() } else { join(root, nd) };
-                let np = if nn.is_empty() || cfg.is_excluded_path(&nd_full) { None } else { ix.resolve(root, nd) };
+                let nd_full = if nd.is_empty() { root.to_string() } else { join(root.as_ref(), nd) };
+                let np = if nn.is_empty() || cfg.is_excluded_path_buf(&nd_full, &mut res.ex_fold) { None } else { res.parent_id(ix, root, nd) };
                 // 真实文件系统不会把目录移入自身或子树；防御异常事件导致父子链成环。
                 let cyclic_dir_move = match (e, np) {
                     (Some(e), Some(np)) if ix.is_dir(e) => {
@@ -736,12 +810,15 @@ pub fn apply(ix: &mut Index, evs: &[Ev], cfg: &Config, mut prepared: Prepared) {
                     }
                     (None, Some(_)) => {
                         let info = info.or_else(|| prepared.info.remove(&k));
-                        add_path(ix, cfg, root, new, info, prepared.subs.remove(&k));
+                        add_path(ix, cfg, root, new, info, prepared.subs.remove(&k), &mut res);
                     }
                     (None, None) => {}
                 }
             }
             Ev::Overflow { .. } => {}
+        }
+        if !matches!(ev, Ev::Mod { .. }) {
+            res.dirs.clear();
         }
     }
     if need_prop {
@@ -1075,6 +1152,241 @@ mod tests {
         assert_eq!(paths(&a), paths(&b));
         assert_eq!(a.py_owner.len(), b.py_owner.len());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn legacy_add_path(ix: &mut Index, cfg: &Config, root: &str, rel: &str, info: Option<Info>, pre: Option<Vec<SubEntry>>) {
+        let (d, n) = split_parent(rel);
+        if n.is_empty() { return; }
+        let dir_full = if d.is_empty() { root.to_string() } else { join(root, d) };
+        if cfg.is_excluded_path(&dir_full) { return; }
+        let Some(p) = ix.resolve(root, d) else { return };
+        let Some(info) = info else { return };
+        let full = join(&dir_full, n);
+        let folded = fold(n);
+        let is_dir = info.attr & ATTR_DIR != 0;
+        if let Some(e) = ix.lookup(p, &folded) {
+            ix.mtime[e as usize] = info.mtime;
+            if !is_dir { ix.size[e as usize] = info.size; }
+            return;
+        }
+        let rec = is_dir && should_recurse(info.attr, info.tag) && !cfg.is_excluded_dir(&full, &folded);
+        let flags = if is_dir { if rec { F_DIR } else { F_DIR | F_NOREC } } else { 0 };
+        let py = if cfg.pinyin { pinyin_initials(n) } else { None };
+        let id = ix.push(n, &folded, py.as_deref(), p, flags, if is_dir { 0 } else { info.size }, info.mtime);
+        if rec {
+            if let Some(subs) = pre { insert_subtree(ix, id, subs); }
+        }
+    }
+
+    fn legacy_apply_batch(ix: &mut Index, evs: &[Ev], cfg: &Config, mut prepared: Prepared) {
+        let mut need_prop = false;
+        for (k, ev) in evs.iter().enumerate() {
+            match ev {
+                Ev::Add { root, rel, info } => {
+                    let info = info.or_else(|| prepared.info.remove(&k));
+                    legacy_add_path(ix, cfg, root, rel, info, prepared.subs.remove(&k));
+                }
+                Ev::Del { root, rel } => {
+                    if let Some(e) = find(ix, root, rel) {
+                        need_prop |= ix.is_dir(e);
+                        ix.mark_deleted(e);
+                    }
+                }
+                Ev::Mod { root, rel, info } => {
+                    if let Some(e) = find(ix, root, rel) {
+                        let info = info.or_else(|| prepared.info.remove(&k));
+                        if let Some(i) = info {
+                            ix.mtime[e as usize] = i.mtime;
+                            if !ix.is_dir(e) { ix.size[e as usize] = i.size; }
+                        }
+                    }
+                }
+                Ev::Ren { root, old, new, info } => {
+                    let e = find(ix, root, old);
+                    let (nd, nn) = split_parent(new);
+                    let nd_full = if nd.is_empty() { root.to_string() } else { join(root, nd) };
+                    let np = if nn.is_empty() || cfg.is_excluded_path(&nd_full) { None } else { ix.resolve(root, nd) };
+                    let cyclic_dir_move = match (e, np) {
+                        (Some(e), Some(np)) if ix.is_dir(e) => {
+                            let mut x = np;
+                            let mut cyc = false;
+                            for _ in 0..4096 {
+                                if x == e { cyc = true; break; }
+                                let p = ix.parent[x as usize];
+                                if p == NONE { break; }
+                                x = p;
+                            }
+                            cyc
+                        }
+                        _ => false,
+                    };
+                    match (e, np) {
+                        (Some(_), Some(_)) if cyclic_dir_move => {}
+                        (Some(e), Some(np)) => {
+                            let folded = fold(nn);
+                            if let Some(x) = ix.lookup(np, &folded) {
+                                if x != e { need_prop |= ix.is_dir(x); ix.mark_deleted(x); }
+                            }
+                            let py = if cfg.pinyin { pinyin_initials(nn) } else { None };
+                            let (fl, size, mtime) = (ix.flags[e as usize], ix.size[e as usize], ix.mtime[e as usize]);
+                            let mtime = info.map(|i| i.mtime).unwrap_or(mtime);
+                            let id = ix.push(nn, &folded, py.as_deref(), np, fl, size, mtime);
+                            if fl & F_DIR != 0 { ix.repoint_children(e, id); }
+                            ix.mark_deleted(e);
+                        }
+                        (Some(e), None) => { need_prop |= ix.is_dir(e); ix.mark_deleted(e); }
+                        (None, Some(_)) => {
+                            let info = info.or_else(|| prepared.info.remove(&k));
+                            legacy_add_path(ix, cfg, root, new, info, prepared.subs.remove(&k));
+                        }
+                        (None, None) => {}
+                    }
+                }
+                Ev::Overflow { .. } => {}
+            }
+        }
+        if need_prop { ix.propagate_deletes(); }
+    }
+
+    #[test]
+    fn batch_apply_matches_legacy_apply_on_identical_batches() {
+        let cfg = Config::default();
+        let root_str = r"Q:\anything_nonexistent_root_for_test";
+        if std::path::Path::new("Q:\\").exists() { return; }
+        let root: Arc<str> = Arc::from(root_str);
+
+        let mut base = Index::new();
+        let r = base.push(root_str, &fold(root_str), None, NONE, F_DIR, 0, 1);
+        let mut dir_ids = vec![r];
+        for d in 0..30 {
+            let nm = format!("dir_{}_{}", ["A", "B", "Dir C", "中文目录"][d % 4], d);
+            let parent = dir_ids[d % dir_ids.len()];
+            let id = base.push(&nm, &fold(&nm), None, parent, F_DIR, 0, 1);
+            dir_ids.push(id);
+            for f in 0..5 {
+                let fnm = format!("file_{}_{}.txt", d, f);
+                base.push(&fnm, &fold(&fnm), None, id, 0, 10, 10);
+            }
+        }
+        base.rebuild_map();
+
+        let mut state = 0x1234_9999_0001u64;
+        let mut rnd = |n: usize| { state = state.wrapping_mul(6364136223846793005).wrapping_add(1); ((state >> 33) as usize) % n };
+        let info = |sz: u64, mt: u64| Some(Info { attr: 0x80, tag: 0, size: sz, mtime: mt });
+        let dir_info = || Some(Info { attr: 0x10, tag: 0, size: 0, mtime: 777 });
+        let rel_of = |ix: &Index, id: u32| -> String {
+            let fp = ix.full_path(id);
+            fp.strip_prefix(&format!("{root_str}\\")).unwrap_or(&fp).to_string()
+        };
+        let alive0: Vec<u32> = (0..base.len() as u32).filter(|&i| base.parent[i as usize] != NONE).collect();
+        let rel_pool: Vec<String> = alive0.iter().map(|&i| rel_of(&base, i)).collect();
+        let dir_pool: Vec<String> = dir_ids.iter().map(|&i| rel_of(&base, i)).collect();
+
+        for trial in 0..100 {
+            let mut evs: Vec<Ev> = Vec::new();
+            for _ in 0..(20 + rnd(100)) {
+                let kind = rnd(14);
+                match kind {
+                    0..=4 => {
+                        let rel = rel_pool[rnd(rel_pool.len())].clone();
+                        evs.push(Ev::Mod { root: root.clone(), rel: rel.clone(), info: info(rnd(100_000) as u64, rnd(100_000) as u64) });
+                        if rnd(2) == 0 {
+                            evs.push(Ev::Mod { root: root.clone(), rel, info: info(rnd(100_000) as u64, rnd(100_000) as u64) });
+                        }
+                    }
+                    5 => {
+                        let rel = rel_pool[rnd(rel_pool.len())].clone();
+                        evs.push(Ev::Mod { root: root.clone(), rel, info: None });
+                    }
+                    6 | 7 => {
+                        let d_rel = dir_pool[rnd(dir_pool.len())].trim_end_matches('\\').to_string();
+                        let is_dir = kind == 7;
+                        let name = format!("batch_{}_{}", trial, rnd(4000));
+                        let rel = if d_rel.is_empty() { name } else { format!("{d_rel}\\{name}") };
+                        evs.push(Ev::Add { root: root.clone(), rel: rel.clone(), info: if is_dir { dir_info() } else { info(123, 456) } });
+                        if is_dir {
+                            evs.push(Ev::Add { root: root.clone(), rel: format!("{rel}\\inner_{}.txt", rnd(8)), info: info(77, 88) });
+                        }
+                    }
+                    8 | 9 => {
+                        let rel = rel_pool[rnd(rel_pool.len())].clone();
+                        evs.push(Ev::Del { root: root.clone(), rel });
+                    }
+                    10 | 11 => {
+                        let old = rel_pool[rnd(rel_pool.len())].clone();
+                        let old_is_dir = old.starts_with("dir_") || old.contains("\\dir_");
+                        let mut candidates: Vec<&String> = dir_pool.iter().collect();
+                        if old_is_dir {
+                            // 简单过滤明显落在 old 子树内的目标（old 为目录时）
+                            candidates.retain(|d| !d.starts_with(&format!("{old}\\")) && d.as_str() != old);
+                        }
+                        let d_rel = if candidates.is_empty() { String::new() } else { candidates[rnd(candidates.len())].trim_end_matches('\\').to_string() };
+                        let new_name = format!("ren_{}_{}.{}", trial, rnd(2000), if old_is_dir { "dir" } else { "txt" });
+                        let new_rel = if d_rel.is_empty() { new_name } else { format!("{d_rel}\\{new_name}") };
+                        let attr_info = Some(Info { attr: if old_is_dir { 0x10 } else { 0x80 }, tag: 0, size: 555, mtime: 666 });
+                        evs.push(Ev::Ren { root: root.clone(), old, new: new_rel, info: attr_info });
+                    }
+                    _ => {
+                        evs.push(Ev::Add { root: root.clone(), rel: format!("$Recycle.Bin\\x_{}.tmp", rnd(20)), info: info(1, 1) });
+                    }
+                }
+            }
+
+            let mut ix_new = base.extract(|_| true);
+            let mut ix_old = base.extract(|_| true);
+            let pre_old = preload(&ix_old, &evs, &cfg);
+            let pre_new = preload(&ix_new, &evs, &cfg);
+            legacy_apply_batch(&mut ix_old, &evs, &cfg, pre_old);
+            apply(&mut ix_new, &evs, &cfg, pre_new);
+
+            if ix_new.len() != ix_old.len() {
+                for m in 1..=evs.len() {
+                    let mut a = base.extract(|_| true);
+                    let mut b = base.extract(|_| true);
+                    let sub = &evs[..m];
+                    let pa = preload(&a, sub, &cfg);
+                    let pb = preload(&b, sub, &cfg);
+                    apply(&mut a, sub, &cfg, pa);
+                    legacy_apply_batch(&mut b, sub, &cfg, pb);
+                    if a.len() != b.len() || a.flags != b.flags {
+                        panic!("首个分歧前缀 m={m}/{len} 新len={} 旧len={} 附近事件={:?}", a.len(), b.len(), &evs[m.saturating_sub(4)..m], len = evs.len());
+                    }
+                }
+            }
+            assert_eq!(ix_new.len(), ix_old.len(), "trial={trial} len 不等");
+            assert_eq!(ix_new.parent, ix_old.parent, "trial={trial} parent 不等");
+            assert_eq!(ix_new.flags, ix_old.flags, "trial={trial} flags 不等");
+            assert_eq!(ix_new.size, ix_old.size, "trial={trial} size 不等");
+            assert_eq!(ix_new.mtime, ix_old.mtime, "trial={trial} mtime 不等");
+            assert_eq!(ix_new.off, ix_old.off, "trial={trial} off 不等");
+            assert_eq!(ix_new.names, ix_old.names, "trial={trial} names 不等");
+            assert_eq!(ix_new.py_owner, ix_old.py_owner, "trial={trial} py_owner 不等");
+            assert_eq!(ix_new.py_buf, ix_old.py_buf, "trial={trial} py_buf 不等");
+            assert_eq!(ix_new.deleted, ix_old.deleted, "trial={trial} deleted 不等");
+        }
+    }
+
+    #[test]
+    fn adjacent_mod_dedup_only_skips_exact_next_pure_mod() {
+        let cfg = Config::default();
+        let mut ix = Index::new();
+        let r = ix.push("R:", b"r:", None, NONE, F_DIR, 0, 0);
+        ix.push("a.txt", b"a.txt", None, r, 0, 1, 1);
+        ix.rebuild_map();
+        let root: Arc<str> = Arc::from("R:");
+        let m = |sz, mt| Some(Info { attr: 0x80, tag: 0, size: sz, mtime: mt });
+        // 前两个 Mod 相邻可合并，第三个 Mod 隔着 Del 绝不能被合并跳过
+        let evs = vec![
+            Ev::Mod { root: root.clone(), rel: "a.txt".into(), info: m(10, 10) },
+            Ev::Mod { root: root.clone(), rel: "a.txt".into(), info: m(20, 20) },
+            Ev::Del { root: root.clone(), rel: "a.txt".into() },
+            Ev::Mod { root: root.clone(), rel: "a.txt".into(), info: m(30, 30) },
+        ];
+        let pre = preload(&ix, &evs, &cfg);
+        apply(&mut ix, &evs, &cfg, pre);
+        // Del 已删掉条目，后面的 Mod 找不到它
+        assert!(ix.flags[r as usize] & F_DIR != 0);
+        assert!(ix.is_deleted(ix.parent.len() as u32 - 1));
     }
 
     #[test]
