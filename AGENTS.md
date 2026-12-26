@@ -92,7 +92,7 @@ cargo test --bin anything -- --ignored
 ## 关键不变量与易踩的坑
 
 1. **SoA 索引对齐**：`names`（每项带尾部 0）与 `folded` 逐字节对齐，`off` 长度为 `len() + 1`；`parent`、`flags`、`size`、`mtime` 与条目下标一一对应。删除走 `F_DEL` 标记并累计 `deleted`，保存或重建时才清理压缩，不要在遍历时随手改下标。
-2. **排名可能滞后于条目数**：`rank_name`/`rank_path` 可能比 `len()` 短（实时新增条目尚未完成后台排名）。按名称/路径排序必须处理未排名条目的回退排序，不能直接拿 `rank[id]` 当有效名次——这是 0.3.5 刚修过的问题。
+2. **排名可能滞后于条目数、旧路径名次可能部分失效**：`rank_name`/`rank_path` 可能比 `len()` 短（实时新增条目尚未完成后台排名）。`push` 不再清空 `rank_path`；只有目录改名/移动（`repoint_children`）会改变老子孙路径，这些老条目标进 `path_dirty` 位图（`path_dirty_count` 计数，`set_ranks` 清零）。按名称/路径排序用 `sort_partial` 把未排名项与 `path_dirty` 项单独排序后与未失效名次归并，不能直接拿 `rank[id]` 当有效名次。兜底路径比较器 `compare_paths` 必须与 `compute_ranks` 的 `rank_path` 同序（所在目录完整路径字符串序 + 折叠名 + ID），改动时要跑对拍测试。`engine` 的 `spawn_rank` 是单飞合并（`ranking`/`rank_again`），不要绕过它并发调用全量 `compute_ranks` 排名。查询热路径中全表顺序扫描走 `test`，驱动词随机候选过滤走 `test_cand`（无 `dm:` 时不读 `mtime` 列），两者过滤语义必须保持一致。
 3. **结果恢复按条目 ID，不按行号**：实时更新会改变行位置。界面刷新用 `selection_snapshot` / `restore_selection` 按 ID 恢复选中，并区分 `generation` 是否变化；不要退化成全选或按旧行号恢复。
 4. **锁与线程边界**：`index` 是 `RwLock`；`replay` 锁兼作“应用变更”的串行锁；`watch_gate` 只用于串行化“停旧监视、开新监视”，注释明确要求**不在界面线程上等待它**。持锁期间不要发会回调 UI 的通知或做磁盘 I/O。
 5. **查询语义兼容**：

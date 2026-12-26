@@ -98,6 +98,35 @@ fn name_from(ptr: *const u16, bytes: u32) -> String {
     String::from_utf16_lossy(s)
 }
 
+/// 改名配对状态：OLD_NAME 可能因移出监视目录而没有 NEW_NAME，跨缓冲区仍要保留。
+#[derive(Default)]
+struct PairState {
+    pending_old: Option<String>,
+}
+
+impl PairState {
+    fn clear(&mut self) {
+        self.pending_old = None;
+    }
+
+    fn handle(&mut self, root: &Arc<str>, action: u32, name: String, info: Option<Info>) -> Option<Ev> {
+        match action {
+            FILE_ACTION_ADDED => Some(Ev::Add { root: root.clone(), rel: name, info }),
+            FILE_ACTION_REMOVED => Some(Ev::Del { root: root.clone(), rel: name }),
+            FILE_ACTION_MODIFIED => Some(Ev::Mod { root: root.clone(), rel: name, info }),
+            FILE_ACTION_RENAMED_OLD_NAME => {
+                // 前一个 OLD_NAME 一直没有配对 NEW（例如移出了监视范围），按删除补发，避免旧路径永久残留。
+                self.pending_old.replace(name).map(|prev| Ev::Del { root: root.clone(), rel: prev })
+            }
+            FILE_ACTION_RENAMED_NEW_NAME => match self.pending_old.take() {
+                Some(old) => Some(Ev::Ren { root: root.clone(), old, new: name, info }),
+                None => Some(Ev::Add { root: root.clone(), rel: name, info }),
+            },
+            _ => None,
+        }
+    }
+}
+
 fn watch_root(root: Arc<str>, tx: Sender<Ev>, stop: SendHandle) {
     let w = long_path(&root);
     let h = unsafe {
@@ -119,8 +148,8 @@ fn watch_root(root: Arc<str>, tx: Sender<Ev>, stop: SendHandle) {
     let buf_bytes = (buf.len() * 8) as u32;
     let filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
     let mut extended = true;
-    let mut pending_old: Option<String> = None;
-    loop {
+    let mut pairer = PairState::default();
+    'watch: loop {
         let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
         ov.hEvent = ev;
         unsafe { ResetEvent(ev) };
@@ -151,12 +180,14 @@ fn watch_root(root: Arc<str>, tx: Sender<Ev>, stop: SendHandle) {
         let mut bytes = 0u32;
         if unsafe { GetOverlappedResult(h, &ov, &mut bytes, 0) } == 0 {
             if unsafe { GetLastError() } == ERROR_NOTIFY_ENUM_DIR {
+                pairer.clear();
                 let _ = tx.send(Ev::Overflow { root: root.clone() });
                 continue;
             }
             break; // 根目录不可用了（如移动硬盘拔出）
         }
         if bytes == 0 {
+            pairer.clear();
             let _ = tx.send(Ev::Overflow { root: root.clone() });
             continue;
         }
@@ -186,24 +217,9 @@ fn watch_root(root: Arc<str>, tx: Sender<Ev>, stop: SendHandle) {
                     (fi.NextEntryOffset, fi.Action, name, None)
                 }
             };
-            let root = root.clone();
-            let ev = match action {
-                FILE_ACTION_ADDED => Some(Ev::Add { root, rel: name, info }),
-                FILE_ACTION_REMOVED => Some(Ev::Del { root, rel: name }),
-                FILE_ACTION_MODIFIED => Some(Ev::Mod { root, rel: name, info }),
-                FILE_ACTION_RENAMED_OLD_NAME => {
-                    pending_old = Some(name);
-                    None
-                }
-                FILE_ACTION_RENAMED_NEW_NAME => match pending_old.take() {
-                    Some(old) => Some(Ev::Ren { root, old, new: name, info }),
-                    None => Some(Ev::Add { root, rel: name, info }),
-                },
-                _ => None,
-            };
-            if let Some(e) = ev {
+            if let Some(e) = pairer.handle(&root, action, name, info) {
                 if tx.send(e).is_err() {
-                    break;
+                    break 'watch;
                 }
             }
             if next == 0 {
@@ -215,5 +231,63 @@ fn watch_root(root: Arc<str>, tx: Sender<Ev>, stop: SendHandle) {
     unsafe {
         CloseHandle(ev);
         CloseHandle(h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info() -> Option<Info> {
+        Some(Info { attr: 0x80, tag: 0, size: 1, mtime: 2 })
+    }
+
+    #[test]
+    fn rename_pairs_and_unpaired_moves() {
+        let root: Arc<str> = Arc::from("C:");
+        let mut p = PairState::default();
+
+        assert!(p.handle(&root, FILE_ACTION_RENAMED_OLD_NAME, "a.txt".into(), None).is_none());
+        match p.handle(&root, FILE_ACTION_RENAMED_NEW_NAME, "b.txt".into(), info()) {
+            Some(Ev::Ren { old, new, .. }) => { assert_eq!(old, "a.txt"); assert_eq!(new, "b.txt"); }
+            other => panic!("期望改名事件，实际 {other:?}"),
+        }
+
+        // 没有前置 OLD 的 NEW_NAME（从外部移入）按新增处理
+        match p.handle(&root, FILE_ACTION_RENAMED_NEW_NAME, "in.txt".into(), info()) {
+            Some(Ev::Add { rel, .. }) => assert_eq!(rel, "in.txt"),
+            other => panic!("期望新增事件，实际 {other:?}"),
+        }
+
+        // 前一个 OLD 未配对又被新 OLD 顶掉（前一个移出了监视目录）：补发前一个的删除，并继续跟踪新改名
+        assert!(p.handle(&root, FILE_ACTION_RENAMED_OLD_NAME, "out1.txt".into(), None).is_none());
+        match p.handle(&root, FILE_ACTION_RENAMED_OLD_NAME, "move_old.txt".into(), None) {
+            Some(Ev::Del { rel, .. }) => assert_eq!(rel, "out1.txt"),
+            other => panic!("被顶掉的旧路径应补删除，实际 {other:?}"),
+        }
+        match p.handle(&root, FILE_ACTION_RENAMED_NEW_NAME, "move_new.txt".into(), info()) {
+            Some(Ev::Ren { old, new, .. }) => { assert_eq!(old, "move_old.txt"); assert_eq!(new, "move_new.txt"); }
+            other => panic!("期望改名事件，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn overflow_clears_pending_old_and_interleaved_event_keeps_pair() {
+        let root: Arc<str> = Arc::from("C:");
+        let mut p = PairState::default();
+
+        assert!(p.handle(&root, FILE_ACTION_RENAMED_OLD_NAME, "stale.txt".into(), None).is_none());
+        p.clear(); // 溢出后补扫，残留旧配对必须作废
+        match p.handle(&root, FILE_ACTION_RENAMED_NEW_NAME, "after_overflow.txt".into(), info()) {
+            Some(Ev::Add { rel, .. }) => assert_eq!(rel, "after_overflow.txt"),
+            other => panic!("溢出后旧配对不应再拼成改名，实际 {other:?}"),
+        }
+
+        assert!(p.handle(&root, FILE_ACTION_RENAMED_OLD_NAME, "x.txt".into(), None).is_none());
+        assert!(matches!(p.handle(&root, FILE_ACTION_MODIFIED, "other.log".into(), info()), Some(Ev::Mod { .. })));
+        match p.handle(&root, FILE_ACTION_RENAMED_NEW_NAME, "y.txt".into(), info()) {
+            Some(Ev::Ren { old, new, .. }) => { assert_eq!(old, "x.txt"); assert_eq!(new, "y.txt"); }
+            other => panic!("跨普通事件的改名对仍应配对，实际 {other:?}"),
+        }
     }
 }

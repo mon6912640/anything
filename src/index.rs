@@ -54,6 +54,9 @@ pub struct Index {
     /// 大结果集可沿视图直接收集，避免每次搜索重新排序。
     order_name: Vec<u32>,
     order_path: Vec<u32>,
+    /// 实时目录改名/移动后完整路径发生变化的老条目位图，set_ranks 时清零
+    path_dirty: Vec<u64>,
+    path_dirty_count: usize,
     pub deleted: usize,
 }
 
@@ -142,10 +145,7 @@ impl Index {
     }
 
     pub fn push(&mut self, name: &str, folded: &[u8], py: Option<&[u8]>, parent: u32, flags: u8, size: u64, mtime: u64) -> u32 {
-        if flags & F_DIR != 0 {
-            // 新增目录可能移动其他路径的名次，直到重建时按当前父子关系逐项比较。
-            self.rank_path.clear();
-        }
+        // 新条目总是拿到 id >= 旧排名长度，走未排名归并即可；老条目路径未变，不必清空 rank_path。
         let id = self.push_nomap(name, folded, py, parent, flags, size, mtime);
         self.table_insert(key_hash(parent, folded), id);
         id
@@ -272,8 +272,9 @@ impl Index {
         Some(cur)
     }
 
-    /// 目录改名/移动后，把它的直接子项挂到新条目下
+    /// 目录改名/移动后，把它的直接子项挂到新条目下；子树内老条目的完整路径都会变化，记入路径脏位。
     pub fn repoint_children(&mut self, old: u32, new: u32) {
+        self.mark_subtree_path_dirty(old);
         let kids: Vec<u32> = self
             .parent
             .par_iter()
@@ -287,6 +288,75 @@ impl Index {
             let h = self.entry_hash(k);
             self.table_insert(h, k);
         }
+    }
+
+    fn mark_subtree_path_dirty(&mut self, root: u32) {
+        let n = self.len();
+        if n == 0 || root as usize >= n {
+            return;
+        }
+        // 并行分块算位图，避免分配 n 字节状态数组并在写锁内串行走祖先链
+        const CH: usize = 1 << 15;
+        let chunks = n.div_ceil(CH);
+        let parts: Vec<Vec<u64>> = (0..chunks)
+            .into_par_iter()
+            .map(|c| {
+                let a = c * CH;
+                let b = (a + CH).min(n);
+                let mut bits = vec![0u64; (b - a).div_ceil(64)];
+                for i in a..b {
+                    if i as u32 == root {
+                        continue;
+                    }
+                    let mut x = i as u32;
+                    let mut inside = false;
+                    for _ in 0..MAX_DEPTH {
+                        if x == root {
+                            inside = true;
+                            break;
+                        }
+                        if x == NONE {
+                            break;
+                        }
+                        x = self.parent[x as usize];
+                    }
+                    if inside {
+                        bits[(i - a) / 64] |= 1u64 << ((i - a) % 64);
+                    }
+                }
+                bits
+            })
+            .collect();
+
+        // 非末块每块恰好 CH/64 个完整字，按序拼接后位偏移严格连续
+        let merged: Vec<u64> = parts.into_iter().flatten().collect();
+        if self.path_dirty.len() < merged.len() {
+            self.path_dirty.resize(merged.len(), 0);
+        }
+        for (dst, src) in self.path_dirty.iter_mut().zip(merged.iter()) {
+            *dst |= *src;
+        }
+        self.path_dirty_count = self.path_dirty.iter().map(|w| w.count_ones() as usize).sum();
+    }
+
+    pub fn path_dirty_count(&self) -> usize {
+        self.path_dirty_count
+    }
+
+    #[inline]
+    pub fn is_path_dirty(&self, id: u32) -> bool {
+        let idx = id as usize;
+        let w = idx / 64;
+        w < self.path_dirty.len() && (self.path_dirty[w] & (1u64 << (idx % 64))) != 0
+    }
+
+    /// 排名覆盖长度（可能小于 self.len()）内的有序视图；调用方须自行处理未覆盖条目。
+    pub fn ranked_name_order(&self) -> Option<&[u32]> {
+        (self.order_name.len() == self.rank_name.len()).then_some(&self.order_name)
+    }
+
+    pub fn ranked_path_order(&self) -> Option<&[u32]> {
+        (self.order_path.len() == self.rank_path.len()).then_some(&self.order_path)
     }
 
     /// 每个条目是否“活着”：自身及所有祖先都未删除
@@ -422,6 +492,8 @@ impl Index {
         self.rank_path.clear();
         self.order_name.clear();
         self.order_path.clear();
+        self.path_dirty.clear();
+        self.path_dirty_count = 0;
     }
 
     /// 目录被删除后，把它下面的所有条目也标记为删除
@@ -489,6 +561,8 @@ impl Index {
         self.order_path = invert(&rank_path);
         self.rank_name = rank_name;
         self.rank_path = rank_path;
+        self.path_dirty.clear();
+        self.path_dirty_count = 0;
     }
 
     /// 排名覆盖当前全部条目时，可直接按此顺序收集搜索结果。
@@ -588,6 +662,7 @@ impl Index {
         self.rank_path.shrink_to_fit();
         self.order_name.shrink_to_fit();
         self.order_path.shrink_to_fit();
+        self.path_dirty.shrink_to_fit();
     }
 
     /// 估算内存占用（字节）
@@ -607,5 +682,6 @@ impl Index {
             + self.rank_path.capacity() * 4
             + self.order_name.capacity() * 4
             + self.order_path.capacity() * 4
+            + self.path_dirty.capacity() * 8
     }
 }

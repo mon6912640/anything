@@ -187,10 +187,10 @@ fn native_list_stripes_selection_scroll_and_refresh() {
 #[test]
 fn empty_queries_never_start_a_search() {
     for text in ["", "  \t ", "\"\"", "path:", "under:", "regex:"] {
-        assert!(is_empty_query(text, true), "应按空查询处理：{text:?}");
+        assert!(is_empty_query(text), "应按空查询处理：{text:?}");
     }
     for text in ["needle", "file:", "folder:", "ext:rs", "under:C:\\", "regex:("] {
-        assert!(!is_empty_query(text, true), "不是空查询：{text:?}");
+        assert!(!is_empty_query(text), "不是空查询：{text:?}");
     }
 }
 

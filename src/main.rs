@@ -954,8 +954,9 @@ unsafe fn layout() {
 
 /// 没有任何有效条件的查询在界面上直接显示空结果。
 /// 只改变 UI 行为；ae 等调用方仍可用无条件查询枚举整个索引。
-fn is_empty_query(text: &str, pinyin: bool) -> bool {
-    anything::query::Query::parse(text, pinyin).is_ok_and(|q| q.is_match_all())
+/// 词法判断在界面线程不编译正则。
+fn is_empty_query(text: &str) -> bool {
+    anything::query::Query::is_blank(text)
 }
 
 /// 新查询替换结果时先把虚拟列表清零，由控件丢弃旧选择和焦点。
@@ -1027,7 +1028,7 @@ fn start_search(keep: bool) {
     let seq = a.seq.fetch_add(1, SeqCst) + 1;
     a.last_changes = a.engine.changes.load(SeqCst);
     a.refresh_wanted = false;
-    if is_empty_query(&text, a.engine.cfg().pinyin) {
+    if is_empty_query(&text) {
         a.pending.lock().unwrap().take();
         clear_results();
         return;

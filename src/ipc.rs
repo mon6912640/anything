@@ -98,6 +98,15 @@ fn clean(s: &str) -> String {
     s.replace(['\t', '\r', '\n'], " ")
 }
 
+/// 只要总数（max == 0）时不排序也不倒序：结果行数为 0，总数仍是命中条数。
+fn search_order(req: &Request) -> (SortCol, bool) {
+    if req.max == 0 {
+        (SortCol::None, false)
+    } else {
+        (req.sort, req.desc)
+    }
+}
+
 impl Request {
     pub fn encode(&self) -> String {
         let sort = match self.sort {
@@ -216,7 +225,10 @@ fn handle_client(engine: &Arc<Engine>, pipe: Pipe) -> io::Result<()> {
             engine.rescan();
             writeln!(w, "OK\t0\t0")?;
         }
-        _ => match engine.search(&req.q, req.sort, req.desc, &|| false) {
+        _ => match {
+            let (col, desc) = search_order(&req);
+            engine.search(&req.q, col, desc, &|| false)
+        } {
             Ok(Some(h)) => {
                 writeln!(w, "OK\t{}\t{:.1}", h.ids.len(), h.millis)?;
                 // 分块格式化：每块只短暂持有读锁，客户端读得慢也不会挡住实时更新
@@ -281,5 +293,44 @@ pub fn describe_status(line: &str) -> String {
         s
     } else {
         line.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::engine::Engine;
+    use crate::index::NONE;
+    use crate::util::fold;
+
+    #[test]
+    fn count_only_search_skips_sort_and_keeps_exact_total() {
+        let req = Request { max: 0, offset: 3, sort: SortCol::Date, desc: true, ..Request::default() };
+        assert_eq!(search_order(&req), (SortCol::None, false));
+
+        let req2 = Request { max: 20, offset: 1, sort: SortCol::Size, desc: true, ..Request::default() };
+        assert_eq!(search_order(&req2), (SortCol::Size, true));
+
+        let eng = Engine::new(Config::default());
+        {
+            let mut ix = eng.index.write().unwrap();
+            let root = ix.push("C:", b"c:", None, NONE, crate::index::F_DIR, 0, 1);
+            for (name, sz) in [("b.txt", 30u64), ("a.txt", 10), ("c.txt", 20)] {
+                ix.push(name, &fold(name), None, root, 0, sz, sz);
+            }
+            let (rn, rp) = ix.compute_ranks();
+            ix.set_ranks(rn, rp);
+        }
+        let (col, desc) = search_order(&req);
+        let sorted = eng.search("txt", SortCol::Name, true, &|| false).unwrap().unwrap();
+        let counted = eng.search("txt", col, desc, &|| false).unwrap().unwrap();
+        assert_eq!(counted.ids.len(), 3);
+        assert_eq!(counted.ids.len(), sorted.ids.len());
+
+        let mut buf = Vec::new();
+        write_records(&mut buf, &eng.index.read().unwrap(), &counted.ids, req.offset, req.max).unwrap();
+        assert!(buf.is_empty(), "max=0 不应写任何结果行");
+        assert_eq!(counted.ids.len(), 3, "offset/max 不能影响总数");
     }
 }

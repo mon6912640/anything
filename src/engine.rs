@@ -54,6 +54,10 @@ pub struct Engine {
     save_lock: Mutex<()>,
     notify: Mutex<Option<Box<dyn Fn(Notice) + Send + Sync>>>,
     pub ready: AtomicBool,
+    /// 排名计算单飞标志与补算请求标志，避免多盘同时扫完时重复并发全量排名
+    ranking: AtomicBool,
+    rank_again: AtomicBool,
+    pub rank_computations: AtomicUsize,
 }
 
 impl Engine {
@@ -79,6 +83,9 @@ impl Engine {
             save_lock: Mutex::new(()),
             notify: Mutex::new(None),
             ready: AtomicBool::new(false),
+            ranking: AtomicBool::new(false),
+            rank_again: AtomicBool::new(false),
+            rank_computations: AtomicUsize::new(0),
         })
     }
 
@@ -257,13 +264,18 @@ impl Engine {
         let t = Instant::now();
         // 每个根目录独立扫描（各自的线程池），哪个先扫完就先并入索引：
         // 固态盘几十秒就能搜，不必等机械盘
+        let hints = {
+            let ix = self.index.read().unwrap();
+            root_scan_hints(&ix, &roots)
+        };
         let (tx, rx) = channel::<(String, Index)>();
         for r in &roots {
             let (me, cfg, tx, r) = (self.clone(), cfg.clone(), tx.clone(), r.clone());
+            let cap_hint = hints.get(&fold(&r)).copied().unwrap_or((0, 0));
             std::thread::Builder::new()
                 .name(format!("anything-rescan-{r}"))
                 .spawn(move || {
-                    let ix = scan_root(&r, &cfg, threads_for(&r, &cfg), &me.scan_progress, &me.scan_cancel, (0, 0));
+                    let ix = scan_root(&r, &cfg, threads_for(&r, &cfg), &me.scan_progress, &me.scan_cancel, cap_hint);
                     let _ = tx.send((r, ix));
                 })
                 .unwrap();
@@ -392,20 +404,47 @@ impl Engine {
     }
 
     fn spawn_rank(self: &Arc<Self>) {
+        self.rank_again.store(true, SeqCst);
+        if self.ranking.swap(true, SeqCst) {
+            return; // 已有排名线程在跑，由它看到 rank_again 后补跑最新快照
+        }
         let me = self.clone();
-        std::thread::spawn(move || me.rank_now());
+        std::thread::spawn(move || {
+            loop {
+                while me.rank_again.swap(false, SeqCst) {
+                    me.rank_now();
+                    if me.rank_again.load(SeqCst) {
+                        // 变更密集时给实时更新和界面读锁留出窗口，避免连续全量排名占住读锁
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                }
+                me.ranking.store(false, SeqCst);
+                // 收口竞争：running 刚置 false 前后来了新请求，重新认领继续跑；否则由新调用方认领。
+                if !me.rank_again.load(SeqCst) {
+                    break;
+                }
+                if me.ranking.compare_exchange(false, true, SeqCst, SeqCst).is_err() {
+                    break;
+                }
+            }
+        });
     }
 
-    /// 重新计算排序名次（读锁下计算，写锁下替换）
+    /// 重新计算排序名次（读锁下计算，写锁下替换；只在单飞排名循环里调用）
     fn rank_now(&self) {
-        let (generation, rn, rp) = {
+        self.rank_computations.fetch_add(1, SeqCst);
+        let (generation, changes, rn, rp) = {
             let ix = self.index.read().unwrap();
             let g = self.generation.load(SeqCst);
+            let c = self.changes.load(SeqCst);
             let (rn, rp) = ix.compute_ranks();
-            (g, rn, rp)
+            (g, c, rn, rp)
         };
         let mut ix = self.index.write().unwrap();
-        if self.generation.load(SeqCst) == generation && rn.len() <= ix.len() {
+        if self.generation.load(SeqCst) == generation
+            && self.changes.load(SeqCst) == changes
+            && rn.len() <= ix.len()
+        {
             ix.set_ranks(rn, rp);
         }
     }
@@ -418,10 +457,13 @@ impl Engine {
             if self.scanning.load(SeqCst) {
                 continue;
             }
-            // 新条目暂未参与排名也能正确排序（走较慢的直接比较），所以不必频繁重算
-            let unranked = self.index.read().unwrap().unranked();
-            if unranked >= 50_000 || (unranked > 0 && last_rank.elapsed() >= Duration::from_secs(600)) {
-                self.rank_now();
+            // 新条目或路径变化暂时走归并排序，定期/按量触发一次单飞全量排名恢复有序视图
+            let (unranked, path_dirty) = {
+                let ix = self.index.read().unwrap();
+                (ix.unranked(), ix.path_dirty_count())
+            };
+            if unranked >= 50_000 || path_dirty > 0 || (unranked > 0 && last_rank.elapsed() >= Duration::from_secs(600)) {
+                self.spawn_rank();
                 last_rank = Instant::now();
             }
             if self.dirty.load(SeqCst) && last_save.elapsed() >= Duration::from_secs(600) {
@@ -470,6 +512,39 @@ impl Engine {
         query::sort(&ix, &mut ids, col, desc);
         Ok(Some(Hits { ids, generation, millis: t.elapsed().as_secs_f64() * 1000.0 }))
     }
+}
+
+/// 估算每个根目录在旧索引中的存活条目数和名字字节数，作为重扫预分配提示（不含已删除及未存活子项）。
+fn root_scan_hints(ix: &Index, roots: &[String]) -> HashMap<Vec<u8>, (usize, usize)> {
+    let wanted: HashMap<Vec<u8>, usize> = roots.iter().enumerate().map(|(i, r)| (fold(r), i)).collect();
+    let mut id_to_pos: HashMap<u32, usize> = HashMap::new();
+    for i in 0..ix.len() {
+        if ix.parent[i] == NONE && !ix.is_deleted(i as u32) {
+            if let Some(&pos) = wanted.get(ix.folded_name(i as u32)) {
+                id_to_pos.insert(i as u32, pos);
+            }
+        }
+    }
+    if id_to_pos.is_empty() {
+        return HashMap::new();
+    }
+    let root_ids = ix.root_ids();
+    let mut hints = vec![(0usize, 0usize); roots.len()];
+    for i in 0..ix.len() {
+        let rid = root_ids[i];
+        if rid != NONE {
+            if let Some(&pos) = id_to_pos.get(&rid) {
+                hints[pos].0 += 1;
+                hints[pos].1 += (ix.off[i + 1] - ix.off[i]) as usize;
+            }
+        }
+    }
+    roots
+        .iter()
+        .zip(hints)
+        .filter(|(_, h)| h.0 > 0)
+        .map(|(r, h)| (fold(r), h))
+        .collect()
 }
 
 fn find(ix: &Index, root: &str, rel: &str) -> Option<u32> {
@@ -616,7 +691,28 @@ pub fn apply(ix: &mut Index, evs: &[Ev], cfg: &Config, mut prepared: Prepared) {
                 let (nd, nn) = split_parent(new);
                 let nd_full = if nd.is_empty() { root.to_string() } else { join(root, nd) };
                 let np = if nn.is_empty() || cfg.is_excluded_path(&nd_full) { None } else { ix.resolve(root, nd) };
+                // 真实文件系统不会把目录移入自身或子树；防御异常事件导致父子链成环。
+                let cyclic_dir_move = match (e, np) {
+                    (Some(e), Some(np)) if ix.is_dir(e) => {
+                        let mut x = np;
+                        let mut cyc = false;
+                        for _ in 0..4096 {
+                            if x == e {
+                                cyc = true;
+                                break;
+                            }
+                            let p = ix.parent[x as usize];
+                            if p == NONE {
+                                break;
+                            }
+                            x = p;
+                        }
+                        cyc
+                    }
+                    _ => false,
+                };
                 match (e, np) {
+                    (Some(_), Some(_)) if cyclic_dir_move => {}
                     (Some(e), Some(np)) => {
                         let folded = fold(nn);
                         if let Some(x) = ix.lookup(np, &folded) {
@@ -898,5 +994,170 @@ mod tests {
         }
         assert!(entered, "探针进程没有执行到 SHGetFileInfoW");
         assert!(!exited, "SHGetFileInfoW 在 4 秒内返回了，这条路径没有堵住调用线程");
+    }
+
+    #[test]
+    fn root_scan_hints_counts_only_alive_roots_and_descendants() {
+        let mut ix = Index::new();
+        for r in ["D:", "E:", "F:"] {
+            let root = ix.push(r, &fold(r), None, NONE, F_DIR, 0, 0);
+            let dir = ix.push("sub", b"sub", None, root, F_DIR, 0, 0);
+            ix.push("a.txt", b"a.txt", None, dir, 0, 10, 0);
+            let f2 = ix.push("b.txt", b"b.txt", None, root, 0, 20, 0);
+            ix.mark_deleted(f2);
+            if r == "D:" {
+                // 目录标记删除但尚未 propagate：其未标 F_DEL 的子项也不能计入提示
+                ix.mark_deleted(dir);
+            }
+        }
+        let roots = vec!["d:".to_string(), "E:".to_string()];
+        let hints = root_scan_hints(&ix, &roots);
+
+        let expected_for = |root_name: &str| -> (usize, usize) {
+            let mut cnt = 0usize;
+            let mut bytes = 0usize;
+            for i in 0..ix.len() {
+                let mut x = i as u32;
+                let mut alive = true;
+                let mut root_ok = false;
+                loop {
+                    if ix.flags[x as usize] & crate::index::F_DEL != 0 {
+                        alive = false;
+                        break;
+                    }
+                    let p = ix.parent[x as usize];
+                    if p == NONE {
+                        root_ok = ix.name(x) == root_name;
+                        break;
+                    }
+                    x = p;
+                }
+                if alive && root_ok {
+                    cnt += 1;
+                    bytes += (ix.off[i + 1] - ix.off[i]) as usize;
+                }
+            }
+            (cnt, bytes)
+        };
+
+        assert_eq!(hints.get(&fold("D:")).copied().unwrap_or((0, 0)), expected_for("D:"));
+        assert_eq!(hints.get(&fold("E:")).copied().unwrap_or((0, 0)), expected_for("E:"));
+        assert_eq!(expected_for("D:"), (1, 3)); // 只剩根目录 "D:"（名字字节 + 尾 0 = 3 字节）
+        assert!(!hints.contains_key(&fold("F:")));
+        assert!(!hints.contains_key(&fold("X:")));
+    }
+
+    #[test]
+    fn scan_root_cap_hint_preserves_scan_results() {
+        let dir = std::env::temp_dir().join(format!("anything-caphint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in 0..5 {
+            let sub = dir.join(format!("d{d}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..8 {
+                std::fs::write(sub.join(format!("文件{f}.txt")), b"hello").unwrap();
+            }
+        }
+        let root = dir.to_string_lossy().trim_end_matches('\\').to_string();
+        let cfg = Config { pinyin: true, ..Config::default() };
+        let prog = AtomicUsize::new(0);
+        let cancel = AtomicBool::new(false);
+        let a = scan_root(&root, &cfg, 2, &prog, &cancel, (0, 0));
+        let b = scan_root(&root, &cfg, 2, &prog, &cancel, (10_000, 500_000));
+        let paths = |ix: &Index| {
+            let mut v: Vec<(String, u64, bool)> = (0..ix.len() as u32)
+                .filter(|&i| !ix.is_deleted(i))
+                .map(|i| (ix.full_path(i), ix.size[i as usize], ix.is_dir(i)))
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(paths(&a), paths(&b));
+        assert_eq!(a.py_owner.len(), b.py_owner.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cyclic_directory_move_is_ignored_without_corrupting_tree() {
+        let cfg = Config::default();
+        let mut ix = Index::new();
+        let root = ix.push("C:", &fold("C:"), None, NONE, F_DIR, 0, 0);
+        let dir = ix.push("sub", b"sub", None, root, F_DIR, 0, 0);
+        let deep = ix.push("deep", b"deep", None, dir, F_DIR, 0, 0);
+        ix.push("f.txt", b"f.txt", None, deep, 0, 1, 1);
+        let evs = vec![Ev::Ren {
+            root: Arc::from("C:"),
+            old: "sub".into(),
+            new: r"sub\deep\sub".into(),
+            info: Some(dir_info()),
+        }];
+        let prepared = preload(&ix, &evs, &cfg);
+        apply(&mut ix, &evs, &cfg, prepared);
+        assert!(ix.resolve("C:", r"sub\deep").is_some(), "自环移动应被忽略，原目录树保持完整");
+        let mut x = dir;
+        for _ in 0..16 {
+            x = ix.parent[x as usize];
+            if x == NONE { break; }
+        }
+        assert_eq!(x, NONE, "移动后不应出现父链环");
+    }
+
+    #[test]
+    fn spawn_rank_singleflight_coalesces_concurrent_requests_and_installs_clean_ranks() {
+        let mut ix = Index::new();
+        let root = ix.push("C:", &fold("C:"), None, NONE, F_DIR, 0, 0);
+        for d in 0..40 {
+            let dname = format!("dir{d}");
+            let dp = ix.push(&dname, &fold(&dname), None, root, F_DIR, 0, 0);
+            for f in 0..200 {
+                let fname = format!("file{f}_{d}.txt");
+                ix.push(&fname, &fold(&fname), None, dp, 0, f as u64, d as u64);
+            }
+        }
+        ix.rebuild_map();
+        let eng = Engine::new(Config::default());
+        *eng.index.write().unwrap() = ix;
+
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let e = eng.clone();
+                s.spawn(move || {
+                    for _ in 0..30 {
+                        e.spawn_rank();
+                    }
+                });
+            }
+        });
+        // 请求全部投递后再并发追加文件，期间继续触发排名请求
+        for k in 0..200u32 {
+            {
+                let mut w = eng.index.write().unwrap();
+                let nm = format!("late_{k}.txt");
+                w.push(&nm, &fold(&nm), None, root, 0, k as u64, 1);
+            }
+            eng.spawn_rank();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            std::thread::sleep(Duration::from_millis(30));
+            if !eng.ranking.load(SeqCst) && !eng.rank_again.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(60));
+                if !eng.ranking.load(SeqCst) && !eng.rank_again.load(SeqCst) {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "排名单飞线程未在超时内收敛");
+        }
+
+        let runs = eng.rank_computations.load(SeqCst);
+        assert!(runs >= 1 && runs < 60, "并发请求未被有效合并，实际排名计算次数 {runs}");
+        let ix = eng.index.read().unwrap();
+        assert_eq!(ix.rank_name.len(), ix.len());
+        assert_eq!(ix.rank_path.len(), ix.len());
+        assert_eq!(ix.path_dirty_count(), 0);
+        let (rn, rp) = ix.compute_ranks();
+        assert_eq!(ix.rank_name, rn);
+        assert_eq!(ix.rank_path, rp);
     }
 }
