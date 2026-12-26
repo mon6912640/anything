@@ -454,14 +454,18 @@ fn saved_window_rect_visibility_check() {
     }
 }
 
+static SETTINGS_UI_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn native_settings_save_cancel_and_defaults() {
+    let _serial = SETTINGS_UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use std::sync::{Arc, Mutex};
 
     let parent = TestWindow::new();
     let saved = Arc::new(Mutex::new(Vec::new()));
     let mut custom = Config::default();
-    custom.set_roots(vec![r"D:\Work\".into(), r"E:\Archive".into()]);
+    let tmp_root = std::env::temp_dir().to_string_lossy().to_string();
+    custom.set_roots(vec![tmp_root, r"C:\".into()]);
     custom.set_excludes(vec!["Node_Modules".into(), r"D:\Temp\".into()]);
     custom.hotkey = "Ctrl+Alt+Space".into();
     custom.rescan_on_start = anything::config::Rescan::Off;
@@ -496,7 +500,7 @@ fn native_settings_save_cancel_and_defaults() {
         let wcy = wr.top + (wr.bottom - wr.top) / 2;
         assert!((pcx - wcx).abs() <= 2 && (pcy - wcy).abs() <= 2,
             "设置窗口应居中于主窗口: owner center=({pcx},{pcy}), settings center=({wcx},{wcy})");
-        assert_eq!(get_text(GetDlgItem(window, settings::ROOTS as i32)), "D:\\Work\r\nE:\\Archive");
+        assert_eq!(get_text(GetDlgItem(window, settings::ROOTS as i32)), custom.roots.join("\r\n"));
         assert_eq!(get_text(GetDlgItem(window, settings::EXCLUDES as i32)), "Node_Modules\r\nD:\\Temp");
         SetWindowTextW(GetDlgItem(window, settings::THREADS as i32), wide("9").as_ptr());
         SendMessageW(window, WM_COMMAND, settings::SAVE, 0);
@@ -522,12 +526,163 @@ fn native_settings_save_cancel_and_defaults() {
         SendMessageW(window, WM_COMMAND, settings::DEFAULTS, 0);
         assert_eq!(get_text(GetDlgItem(window, settings::THREADS as i32)), "12");
         assert_eq!(get_text(GetDlgItem(window, settings::HOTKEY as i32)), "Ctrl+Alt+F");
+        assert_eq!(SendMessageW(GetDlgItem(window, settings::PINYIN as i32), BM_GETCHECK, 0, 0), BST_CHECKED as isize);
+        assert_eq!(SendMessageW(GetDlgItem(window, settings::AUTOSTART as i32), BM_GETCHECK, 0, 0), BST_UNCHECKED as isize,
+            "恢复默认应重置开机自动启动");
+        assert_eq!(SendMessageW(GetDlgItem(window, settings::CONTEXT_MENU as i32), BM_GETCHECK, 0, 0), BST_UNCHECKED as isize,
+            "恢复默认应重置右键菜单勾选");
         assert_eq!(saved.lock().unwrap().len(), 1, "恢复默认不能提前保存");
         SendMessageW(window, WM_COMMAND, settings::CANCEL, 0);
         assert!(IsWindow(window) == 0);
         assert_ne!(IsWindowEnabled(parent.0), 0);
     }
     assert_eq!(saved.lock().unwrap().len(), 1, "取消不能调用保存回调");
+}
+
+#[test]
+fn settings_pure_helpers_and_hotkey_capture_rules() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_F1, VK_SPACE};
+
+    assert_eq!(settings::hotkey_text_for_key(b'k' as u32, MOD_CONTROL | MOD_ALT), None, "虚拟键应为大写 A-Z 码");
+    assert_eq!(settings::hotkey_text_for_key(b'K' as u32, MOD_CONTROL | MOD_ALT), Some("Ctrl+Alt+K".into()));
+    assert_eq!(settings::hotkey_text_for_key(b'K' as u32, MOD_CONTROL | MOD_SHIFT), Some("Ctrl+Shift+K".into()));
+    assert_eq!(settings::hotkey_text_for_key(b'7' as u32, MOD_WIN | MOD_ALT), Some("Alt+Win+7".into()));
+    assert_eq!(settings::hotkey_text_for_key(VK_SPACE as u32, MOD_ALT), Some("Alt+Space".into()));
+    assert_eq!(settings::hotkey_text_for_key(VK_F1 as u32 + 11, MOD_CONTROL), Some("Ctrl+F12".into()));
+    assert_eq!(settings::hotkey_text_for_key(b'K' as u32, MOD_SHIFT), None, "单独 Shift+字母不允许录成全局热键");
+    assert_eq!(settings::hotkey_text_for_key(b'K' as u32, 0), None, "裸字母不允许录成全局热键");
+    assert_eq!(settings::hotkey_text_for_key(VK_SHIFT as u32, MOD_SHIFT), None, "纯修饰键不录入");
+
+    assert_eq!(
+        settings::dedup_paths(vec!["D:\\Work".into(), "d:\\work".into(), "D:\\Work2".into(), "D:\\Work".into()]),
+        vec!["D:\\Work".to_string(), "D:\\Work2".to_string()]
+    );
+    assert!(settings::text_contains_path("D:\\Work\r\nC:\\Temp", " d:\\work\\ "));
+    assert!(!settings::text_contains_path("D:\\Work\r\nC:\\Temp", "D:\\Work2"));
+
+    let missing = settings::missing_local_roots(&[
+        r"C:\".into(),
+        std::env::temp_dir().to_string_lossy().to_string(),
+        r"Z:\anything_definitely_missing_987654".into(),
+        r"\\nonexistent-host-for-test\share".into(),
+    ]);
+    assert_eq!(missing, vec![r"Z:\anything_definitely_missing_987654".to_string()], "只报告本地不存在目录，不探测 UNC");
+
+    assert!(change_hotkey("Ctrl+Alt+F", "   ").is_ok(), "留空热键应视为关闭快捷键而不是报错");
+}
+
+unsafe extern "system" fn collect_child(hwnd: HWND, lp: LPARAM) -> windows_sys::core::BOOL {
+    unsafe {
+        let v = &mut *(lp as *mut Vec<HWND>);
+        v.push(hwnd);
+        1
+    }
+}
+
+#[test]
+fn settings_layout_no_overlap_esc_and_error_focus() {
+    let _serial = SETTINGS_UI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let parent = TestWindow::new();
+    unsafe {
+        SetWindowPos(parent.0, null_mut(), 80, 60, 900, 700, SWP_NOZORDER);
+        let open = || {
+            settings::show(parent.0, Config::default(), true, true, null_mut(), |_| Ok(()));
+            let w = FindWindowW(wide("AnythingSettingsWindow").as_ptr(), null());
+            assert!(!w.is_null());
+            w
+        };
+
+        // 1) 客户区尺寸与排版不重叠、底部按钮对齐
+        let window = open();
+        let dpi = GetDpiForWindow(window);
+        let mut cr: RECT = std::mem::zeroed();
+        GetClientRect(window, &mut cr);
+        assert_eq!(cr.right - cr.left, settings::CLIENT_W * dpi as i32 / 96);
+        assert_eq!(cr.bottom - cr.top, settings::CLIENT_H * dpi as i32 / 96);
+
+        let mut children: Vec<HWND> = Vec::new();
+        EnumChildWindows(window, Some(collect_child), &mut children as *mut Vec<HWND> as LPARAM);
+        let mut rects: Vec<(HWND, RECT)> = children.iter().filter(|&&h| {
+            let style = GetWindowLongW(h, GWL_STYLE) as u32;
+            style & BS_GROUPBOX as u32 == 0 && IsWindowVisible(h) != 0
+        }).map(|&h| {
+            let mut r: RECT = std::mem::zeroed();
+            GetWindowRect(h, &mut r);
+            (h, r)
+        }).collect();
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let (ha, a) = rects[i];
+                let (hb, b) = rects[j];
+                let overlap = a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+                assert!(!overlap, "子控件矩形不应重叠: {ha:?} ({},{})-({},{}) 与 {hb:?} ({},{})-({},{})",
+                    a.left, a.top, a.right, a.bottom, b.left, b.top, b.right, b.bottom);
+            }
+        }
+        let group = children.iter().find(|&&h| GetWindowLongW(h, GWL_STYLE) as u32 & BS_GROUPBOX as u32 != 0).copied().unwrap();
+        let mut gr: RECT = std::mem::zeroed();
+        GetWindowRect(group, &mut gr);
+        let mut dr: RECT = std::mem::zeroed();
+        let mut xr: RECT = std::mem::zeroed();
+        GetWindowRect(GetDlgItem(window, settings::DEFAULTS as i32), &mut dr);
+        GetWindowRect(GetDlgItem(window, settings::CANCEL as i32), &mut xr);
+        assert_eq!(dr.left, gr.left, "恢复默认按钮左缘与分组框对齐");
+        assert_eq!(xr.right, gr.right, "取消按钮右缘与分组框对齐");
+        rects.clear();
+
+        // 2) 恢复默认三个复选框；热键子类 Backspace 清空
+        let hotkey = GetDlgItem(window, settings::HOTKEY as i32);
+        SendMessageW(hotkey, WM_KEYDOWN, VK_BACK as usize, 0);
+        assert_eq!(get_text(hotkey), "", "热键框内 Backspace 清空");
+        SetWindowTextW(hotkey, wide("Ctrl+Alt+K").as_ptr());
+        SendMessageW(hotkey, WM_KEYDOWN, VK_RIGHT as usize, 0);
+        assert_eq!(get_text(hotkey), "Ctrl+Alt+K", "普通按键不被热键子类吞掉");
+        SendMessageW(window, WM_COMMAND, settings::DEFAULTS, 0);
+        assert_eq!(SendMessageW(GetDlgItem(window, settings::AUTOSTART as i32), BM_GETCHECK, 0, 0), 0);
+        assert_eq!(SendMessageW(GetDlgItem(window, settings::CONTEXT_MENU as i32), BM_GETCHECK, 0, 0), 0);
+
+        // 3) 线程数越界保存：弹提示后焦点与选中定位到出错输入框
+        let hdd = GetDlgItem(window, settings::HDD_THREADS as i32);
+        SetWindowTextW(hdd, wide("99").as_ptr());
+        let closer = std::thread::spawn(|| {
+            let title = wide("无法保存设置");
+            let cls = wide("#32770");
+            let mut seen = false;
+            for _ in 0..600 {
+                let dlg = FindWindowW(cls.as_ptr(), title.as_ptr());
+                if dlg.is_null() {
+                    if seen { break; }
+                } else {
+                    seen = true;
+                    PostMessageW(dlg, WM_SYSCOMMAND, SC_CLOSE as usize, 0);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        SendMessageW(window, WM_COMMAND, settings::SAVE, 0);
+        closer.join().unwrap();
+        let mut gi: GUITHREADINFO = std::mem::zeroed();
+        gi.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        assert_ne!(GetGUIThreadInfo(GetWindowThreadProcessId(window, null_mut()), &mut gi), 0);
+        assert_eq!(gi.hwndFocus, hdd, "保存报错后焦点应回到出错的机械盘线程输入框");
+        assert_eq!(IsWindow(window) != 0, true, "校验失败时设置窗口保留");
+
+        // 4) Esc 通过 handle_message 关闭设置窗口
+        SendMessageW(window, WM_COMMAND, settings::CANCEL, 0);
+        assert_eq!(IsWindow(window), 0);
+        let window = open();
+        let threads = GetDlgItem(window, settings::THREADS as i32);
+        SetFocus(threads);
+        let mut m: MSG = std::mem::zeroed();
+        m.hwnd = threads;
+        m.message = WM_KEYDOWN;
+        m.wParam = VK_ESCAPE as usize;
+        m.lParam = 0x0001_0001;
+        let handled = settings::handle_message(&mut m);
+        assert!(handled, "IsDialogMessageW 应接管 Esc");
+        assert_eq!(IsWindow(window), 0, "Esc 应关闭设置窗口");
+        assert_ne!(IsWindowEnabled(parent.0), 0, "关闭设置后主窗口恢复可用");
+    }
 }
 
 #[test]
@@ -796,7 +951,7 @@ fn executable_path_cold_start_and_existing_instance() {
         println!("settings-window: save applied without rescanning or rewriting the index");
 
         // 首次启动主窗口居中；用户移动并调整大小后退出，下次启动恢复保存的位置与尺寸。
-        let (mut mx, mut my, mut mw, mut mh) = (0i32, 0i32, 0i32, 0i32);
+        let (mx, my, mw, mh);
         {
             let mut mi: MONITORINFO = std::mem::zeroed();
             mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;

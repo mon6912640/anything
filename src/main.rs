@@ -3081,7 +3081,15 @@ fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
 
 /// 设置窗口保存前尝试切换；失败时恢复原快捷键，配置不会写入。
 fn change_hotkey(old: &str, new: &str) -> Result<(), String> {
-    if old == new {
+    let new = new.trim();
+    if old.trim() == new {
+        return Ok(());
+    }
+    if new.is_empty() {
+        let p = APP.load(Relaxed);
+        if !p.is_null() {
+            unsafe { UnregisterHotKey((*p).hwnd, HOTKEY_ID) };
+        }
         return Ok(());
     }
     let Some((mods, vk)) = parse_hotkey(new) else {
@@ -3111,6 +3119,7 @@ fn register_hotkey() {
                     message_box(&format!("全局快捷键 {hk} 已被其他程序占用。\n可在“文件 → 设置”中修改快捷键。"), TITLE, MB_ICONWARNING);
                 }
             }
+            None if hk.trim().is_empty() => {}
             None => {
                 message_box(&format!("无法识别的快捷键：{hk}"), TITLE, MB_ICONWARNING);
             }
