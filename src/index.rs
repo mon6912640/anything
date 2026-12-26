@@ -434,8 +434,21 @@ impl Index {
         root
     }
 
-    /// 复制出指定根目录下的所有有效条目（同时清理已删除条目）
+    /// 复制出指定根目录下的所有有效条目（同时清理已删除条目，并重建查找表）
     pub fn extract(&self, keep_root: impl Fn(&str) -> bool) -> Index {
+        let mut out = self.extract_parts(keep_root, None);
+        out.rebuild_map();
+        out
+    }
+
+    /// 为紧接着 `append(extra)` 预留列容量的 extract：不预建查找表（合并后统一 rebuild_map）。
+    /// 保留条目与 extra 的顺序/下标规则和旧 `extract` + `append` 完全一致。
+    pub fn extract_for_append(&self, keep_root: impl Fn(&str) -> bool, extra: &Index) -> Index {
+        self.extract_parts(keep_root, Some(extra))
+    }
+
+    fn extract_parts(&self, keep_root: impl Fn(&str) -> bool, extra: Option<&Index>) -> Index {
+        let (extra_n, extra_bytes) = extra.map_or((0, 0), |e| (e.len(), e.names.len()));
         let n = self.len();
         let roots = self.root_ids();
         let keep: Vec<bool> = (0..n as u32).map(|i| self.parent[i as usize] == NONE && !self.is_deleted(i) && keep_root(self.name(i))).collect();
@@ -450,7 +463,7 @@ impl Index {
                 bytes += (self.off[i + 1] - self.off[i]) as usize;
             }
         }
-        let mut out = Index::with_capacity(m as usize, bytes);
+        let mut out = Index::with_capacity(m as usize + extra_n, bytes + extra_bytes);
         let mut k = 0usize;
         for i in 0..n {
             while k < self.py_owner.len() && (self.py_owner[k] as usize) < i {
@@ -468,7 +481,11 @@ impl Index {
             let np = if p == NONE { NONE } else { newid[p as usize] };
             out.push_nomap(self.name(i as u32), self.folded_name(i as u32), py, np, self.flags[i], self.size[i], self.mtime[i]);
         }
-        out.rebuild_map();
+        if let Some(e) = extra {
+            out.py_buf.reserve(e.py_buf.len());
+            out.py_off.reserve(e.py_owner.len());
+            out.py_owner.reserve(e.py_owner.len());
+        }
         out
     }
 
@@ -768,6 +785,60 @@ mod tests {
             rank_path[i as usize] = r as u32;
         }
         (rank_name, rank_path)
+    }
+
+    #[test]
+    fn extract_for_append_matches_extract_and_never_reallocs() {
+        let mut src = Index::new();
+        let mut part = Index::new();
+        for rname in ["R1", "R2", "R3"] {
+            let root = src.push(rname, &fold(rname), None, NONE, F_DIR, 0, 1);
+            for k in 0..150u32 {
+                let nm = format!("文件_{}_{}.txt", rname, k);
+                let f = fold(&nm);
+                src.push_nomap(&nm, &f, crate::util::pinyin_initials(&nm).as_deref(), root, 0, k as u64, k as u64);
+            }
+        }
+        src.rebuild_map();
+        src.mark_deleted(2);
+
+        let proot = part.push("R1", b"r1", None, NONE, F_DIR, 0, 1);
+        for k in 0..120u32 {
+            let nm = format!("新项目_{k}.txt");
+            let f = fold(&nm);
+            part.push_nomap(&nm, &f, crate::util::pinyin_initials(&nm).as_deref(), proot, 0, k as u64, 99);
+        }
+
+        let rf = fold("R1");
+        let mut a = src.extract(|name| fold(name) != rf);
+        a.append(&part);
+        a.rebuild_map();
+
+        let mut b = src.extract_for_append(|name| fold(name) != rf, &part);
+        let ptrs_before = (
+            b.names.as_ptr(), b.folded.as_ptr(), b.off.as_ptr(), b.parent.as_ptr(),
+            b.size.as_ptr(), b.mtime.as_ptr(), b.py_buf.as_ptr(), b.py_off.as_ptr(), b.py_owner.as_ptr(),
+        );
+        b.append(&part);
+        let ptrs_after = (
+            b.names.as_ptr(), b.folded.as_ptr(), b.off.as_ptr(), b.parent.as_ptr(),
+            b.size.as_ptr(), b.mtime.as_ptr(), b.py_buf.as_ptr(), b.py_off.as_ptr(), b.py_owner.as_ptr(),
+        );
+        assert_eq!(ptrs_before, ptrs_after, "extract_for_append 预留容量后 append 不应重分配任何列");
+        b.rebuild_map();
+
+        assert_eq!(a.off, b.off);
+        assert_eq!(a.parent, b.parent);
+        assert_eq!(a.flags, b.flags);
+        assert_eq!(a.size, b.size);
+        assert_eq!(a.mtime, b.mtime);
+        assert_eq!(a.names, b.names);
+        assert_eq!(a.folded, b.folded);
+        assert_eq!(a.py_off, b.py_off);
+        assert_eq!(a.py_owner, b.py_owner);
+        assert_eq!(a.py_buf, b.py_buf);
+        assert_eq!(a.deleted, b.deleted);
+        assert_eq!(a.slots, b.slots, "两次只建一次表后哈希槽位也应完全一致");
     }
 
     #[test]

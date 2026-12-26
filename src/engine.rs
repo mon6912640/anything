@@ -317,10 +317,10 @@ impl Engine {
             let cur = self.index.read().unwrap();
             let rf = fold(root);
             let wanted: Vec<Vec<u8>> = roots.iter().map(|r| fold(r)).collect();
-            cur.extract(|name| {
+            cur.extract_for_append(|name| {
                 let f = fold(name);
                 f != rf && wanted.contains(&f)
-            })
+            }, &part)
         };
         ix.append(&part);
         drop(part);
@@ -1075,6 +1075,61 @@ mod tests {
         assert_eq!(paths(&a), paths(&b));
         assert_eq!(a.py_owner.len(), b.py_owner.len());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_root_replaces_target_replays_events_and_keeps_other_roots() {
+        let cfg = Config::default();
+        let eng = Engine::new(cfg.clone());
+        {
+            let mut ix = Index::new();
+            let r1 = ix.push("R1:", b"r1:", None, NONE, F_DIR, 0, 1);
+            let r2 = ix.push("R2:", b"r2:", None, NONE, F_DIR, 0, 1);
+            ix.push("old1.txt", b"old1.txt", None, r1, 0, 10, 1);
+            ix.push("keep.txt", b"keep.txt", None, r2, 0, 20, 1);
+            ix.rebuild_map();
+            *eng.index.write().unwrap() = ix;
+        }
+        *eng.replay.lock().unwrap() = Some(vec![Ev::Add {
+            root: Arc::from("R1:"),
+            rel: "live.txt".into(),
+            info: Some(Info { attr: 0x80, tag: 0, size: 99, mtime: 55 }),
+        }]);
+
+        let mut part1 = Index::new();
+        let p1r = part1.push("R1:", b"r1:", None, NONE, F_DIR, 0, 1);
+        part1.push("fresh1.txt", b"fresh1.txt", None, p1r, 0, 11, 1);
+        let roots = vec!["R1:".to_string(), "R2:".to_string()];
+        let gen0 = eng.generation.load(SeqCst);
+
+        eng.publish_root("R1:", part1, &roots, false, &cfg);
+        assert_eq!(eng.generation.load(SeqCst), gen0 + 1);
+        assert!(eng.replay.lock().unwrap().is_some(), "非最后根发布时 replay 缓冲保留");
+        {
+            let ix = eng.index.read().unwrap();
+            assert!(find(&ix, "R1:", "fresh1.txt").is_some(), "新扫的根内容应在索引中");
+            assert!(find(&ix, "R1:", "live.txt").is_some(), "扫描期间该根事件应补放到新索引");
+            assert!(find(&ix, "R1:", "old1.txt").is_none(), "被替换根的旧条目不应残留");
+            assert!(find(&ix, "R2:", "keep.txt").is_some(), "其他根保持不动");
+        }
+
+        *eng.replay.lock().unwrap().as_mut().unwrap() = vec![Ev::Add {
+            root: Arc::from("R2:"),
+            rel: "live2.txt".into(),
+            info: Some(Info { attr: 0x80, tag: 0, size: 88, mtime: 66 }),
+        }];
+        let mut part2 = Index::new();
+        let p2r = part2.push("R2:", b"r2:", None, NONE, F_DIR, 0, 1);
+        part2.push("fresh2.txt", b"fresh2.txt", None, p2r, 0, 22, 1);
+        eng.publish_root("R2:", part2, &roots, true, &cfg);
+        assert!(eng.replay.lock().unwrap().is_none(), "最后根发布完 replay 应清空");
+        let ix = eng.index.read().unwrap();
+        assert_eq!(ix.deleted, 0);
+        assert!(find(&ix, "R1:", "fresh1.txt").is_some());
+        assert!(find(&ix, "R1:", "live.txt").is_some());
+        assert!(find(&ix, "R2:", "fresh2.txt").is_some());
+        assert!(find(&ix, "R2:", "live2.txt").is_some());
+        assert!(find(&ix, "R2:", "keep.txt").is_none());
     }
 
     #[test]
