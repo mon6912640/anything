@@ -41,6 +41,10 @@ pub struct Config {
     pub ex_paths: Vec<Vec<u8>>,
     /// 折叠后的文件夹名
     pub ex_names: HashSet<Vec<u8>>,
+    /// 右键菜单添加的永久排除项完整路径（保留原大小写供展示/回写）；对目录连同子树排除，对文件精确排除自身。
+    pub item_excludes: Vec<String>,
+    /// item_excludes 的折叠形式（无末尾反斜杠），用于快速边界匹配
+    pub item_ex_fold: Vec<Vec<u8>>,
     pub hotkey: String,
     pub rescan_on_start: Rescan,
     pub threads: usize,
@@ -55,6 +59,8 @@ impl Default for Config {
             excludes: DEFAULT_EXCLUDES.iter().map(|s| s.to_string()).collect(),
             ex_paths: vec![],
             ex_names: HashSet::new(),
+            item_excludes: vec![],
+            item_ex_fold: vec![],
             hotkey: "Ctrl+Alt+F".into(),
             rescan_on_start: Rescan::Ssd,
             threads: 12,
@@ -141,9 +147,10 @@ impl Config {
     /// 简洁、稳定地保存当前设置；注释和新增选项的说明由设置界面承担。
     pub fn to_ini(&self) -> String {
         format!(
-            "roots={}\nexcludes={}\nhotkey={}\nrescan_on_start={}\nthreads={}\nhdd_threads={}\npinyin={}\n",
+            "roots={}\nexcludes={}\nitem_excludes={}\nhotkey={}\nrescan_on_start={}\nthreads={}\nhdd_threads={}\npinyin={}\n",
             self.roots.join("|"),
             self.excludes.join("|"),
+            self.item_excludes.join("|"),
             self.hotkey,
             self.rescan_on_start.as_str(),
             self.threads,
@@ -188,6 +195,7 @@ impl Config {
             match k.as_str() {
                 "roots" => self.set_roots(items().map(str::to_string).collect()),
                 "excludes" => self.set_excludes(items().map(str::to_string).collect()),
+                "item_excludes" => self.set_item_excludes(items().map(str::to_string).collect()),
                 "hotkey" => self.hotkey = v.to_string(),
                 "rescan_on_start" => {
                     self.rescan_on_start = match v.to_ascii_lowercase().as_str() {
@@ -237,6 +245,9 @@ impl Config {
         if self.ex_names.contains(folded_name) {
             return true;
         }
+        if !self.item_ex_fold.is_empty() && self.is_item_excluded_buf(full_path, f) {
+            return true;
+        }
         if self.ex_paths.is_empty() {
             return false;
         }
@@ -256,6 +267,9 @@ impl Config {
         f.clear();
         fold_into(full_path, f);
         let f = f.as_slice();
+        if !self.item_ex_fold.is_empty() && self.item_ex_fold.iter().any(|ex| f.starts_with(ex.as_slice()) && (f.len() == ex.len() || f[ex.len()] == b'\\')) {
+            return true;
+        }
         if self.ex_paths.iter().any(|ex| f.starts_with(ex) && (f.len() == ex.len() || f[ex.len()] == b'\\')) {
             return true;
         }
@@ -263,6 +277,46 @@ impl Config {
             return false;
         }
         f.split(|&b| b == b'\\').any(|comp| self.ex_names.contains(comp))
+    }
+
+    pub fn set_item_excludes(&mut self, items: Vec<String>) {
+        self.item_excludes = items;
+        self.rebuild_item_excludes();
+    }
+
+    fn rebuild_item_excludes(&mut self) {
+        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        let mut items = Vec::with_capacity(self.item_excludes.len());
+        let mut folded = Vec::with_capacity(self.item_excludes.len());
+        for raw in &self.item_excludes {
+            let p = raw.trim().trim_end_matches(['\\', '/']);
+            if p.is_empty() {
+                continue;
+            }
+            let f = fold(p);
+            if seen.insert(f.clone()) {
+                items.push(p.to_string());
+                folded.push(f);
+            }
+        }
+        self.item_excludes = items;
+        self.item_ex_fold = folded;
+    }
+
+    /// 精确边界匹配：等于排除项本身，或位于以排除项为前缀的 `\` 子路径下。
+    /// 对目录排除自身及整个子树而不误伤 `test2`；对文件排除该文件而不误伤 `a.txt.bak`。
+    pub fn is_item_excluded_buf(&self, full_path: &str, f: &mut Vec<u8>) -> bool {
+        if self.item_ex_fold.is_empty() {
+            return false;
+        }
+        f.clear();
+        fold_into(full_path, f);
+        self.item_ex_fold.iter().any(|ex| f.starts_with(ex.as_slice()) && (f.len() == ex.len() || f[ex.len()] == b'\\'))
+    }
+
+    pub fn is_item_excluded(&self, full_path: &str) -> bool {
+        let mut f = Vec::with_capacity(full_path.len());
+        self.is_item_excluded_buf(full_path, &mut f)
     }
 }
 
@@ -343,5 +397,39 @@ mod tests {
         std::fs::write(marker.join(SETTINGS_FILE), "pinyin=0\n").unwrap();
         assert!(is_portable_dir(&marker));
         std::fs::remove_dir_all(&marker).unwrap();
+    }
+
+    #[test]
+    fn item_excludes_roundtrip_and_boundary_semantics() {
+        let dir = test_dir("item_ex");
+        let mut cfg = Config::default();
+        cfg.set_item_excludes(vec![
+            r"D:\test\".into(),
+            r"D:\a.txt".into(),
+            r"d:\TEST".into(),
+            "".into(),
+        ]);
+        assert_eq!(cfg.item_excludes, vec![r"D:\test".to_string(), r"D:\a.txt".to_string()]);
+        assert!(cfg.is_item_excluded(r"D:\test"));
+        assert!(cfg.is_item_excluded(r"D:\test\sub\child.txt"));
+        assert!(!cfg.is_item_excluded(r"D:\test2"));
+        assert!(!cfg.is_item_excluded(r"D:\test2\sub"));
+        assert!(cfg.is_item_excluded(r"D:\A.TXT"));
+        assert!(!cfg.is_item_excluded(r"D:\a.txt.bak"));
+        assert!(cfg.is_excluded_dir(r"D:\test", &fold("test")));
+        assert!(cfg.is_excluded_path(r"D:\test\sub"));
+        assert!(!cfg.is_excluded_path(r"D:\test2\sub"));
+
+        cfg.save_to(&dir).unwrap();
+        let loaded = Config::load_from(&dir);
+        assert_eq!(loaded.item_excludes, cfg.item_excludes);
+        assert_eq!(loaded.item_ex_fold, cfg.item_ex_fold);
+
+        // 旧版本配置没有 item_excludes 时默认为空且规则零行为变化
+        std::fs::write(dir.join(SETTINGS_FILE), "roots=D:\\Work\n").unwrap();
+        let legacy = Config::load_from(&dir);
+        assert!(legacy.item_excludes.is_empty());
+        assert!(!legacy.is_item_excluded(r"D:\test"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

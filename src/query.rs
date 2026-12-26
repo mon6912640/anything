@@ -7,6 +7,7 @@
 //!   *.psd  a?c     通配符，匹配完整文件名
 //!   含 \ 的词       在完整路径中匹配，如 work\ 或 \src\*.rs
 //!   path:abc       在完整路径中匹配
+//!   dirpath:abc    只在目录路径部分匹配（文件取所在目录、目录取自身完整路径，均不含文件名；Anything 特有）
 //!   under:C:\dir   只搜该目录之下（整个路径当字面量，不解释通配符和 |）
 //!   regex:^a.*\.rs$  正则（匹配文件名；regex:path:... 匹配完整路径）
 //!   ext:png;jpg    扩展名
@@ -51,6 +52,8 @@ pub struct Term {
     pub neg: bool,
     /// 匹配完整路径而不是文件名
     pub path: bool,
+    /// 仅匹配目录路径部分（path 同时为 true；目标串以 '\' 结尾且不含文件名）
+    pub dir_path: bool,
     /// 多个候选之间是“或”
     pub alts: Vec<Pat>,
     /// 可尝试拼音首字母匹配
@@ -241,7 +244,7 @@ impl Query {
                 if !dir.is_empty() {
                     let mut f = fold(dir);
                     f.push(b'\\');
-                    q.terms.push(Term { neg, path: true, alts: vec![Pat::Sub(Finder::new(&f).into_owned())], py: false });
+                    q.terms.push(Term { neg, path: true, dir_path: false, alts: vec![Pat::Sub(Finder::new(&f).into_owned())], py: false });
                 }
                 continue;
             }
@@ -263,7 +266,7 @@ impl Query {
                 q.max_time = hi.map(|h| h.saturating_sub(1));
                 continue;
             }
-            let (mut body, mut regex, mut path) = (t, false, false);
+            let (mut body, mut regex, mut path, mut dir_path) = (t, false, false, false);
             loop {
                 if let Some(v) = strip_prefix_ci(body, "regex:") {
                     body = v;
@@ -271,6 +274,10 @@ impl Query {
                 } else if let Some(v) = strip_prefix_ci(body, "path:") {
                     body = v;
                     path = true;
+                } else if let Some(v) = strip_prefix_ci(body, "dirpath:") {
+                    body = v;
+                    path = true;
+                    dir_path = true;
                 } else {
                     break;
                 }
@@ -287,7 +294,7 @@ impl Query {
                 continue;
             }
             let py = pinyin && !path && alts.iter().all(|p| p.is_ascii());
-            q.terms.push(Term { neg, path, alts, py });
+            q.terms.push(Term { neg, path, dir_path, alts, py });
         }
         // 文件名条件先算，路径条件（需要拼路径）放后面
         q.terms.sort_by_key(|t| t.path);
@@ -346,7 +353,7 @@ impl Query {
             }
             let mut body = t;
             loop {
-                if let Some(v) = strip_prefix_ci(body, "regex:").or_else(|| strip_prefix_ci(body, "path:")) {
+                if let Some(v) = strip_prefix_ci(body, "regex:").or_else(|| strip_prefix_ci(body, "path:")).or_else(|| strip_prefix_ci(body, "dirpath:")) {
                     body = v;
                 } else {
                     break;
@@ -519,10 +526,34 @@ impl PathCache {
         }
         &self.buf
     }
+
+    /// dirpath: 的目录路径目标串（统一以 '\' 结尾）：
+    /// 文件取所在目录路径（剥掉文件名）；目录取自身完整路径（目录名属于路径）；根项为 name + '\'。
+    fn dir_full(&mut self, ix: &Index, id: u32) -> &[u8] {
+        let p = ix.parent[id as usize];
+        self.buf.clear();
+        if p == NONE {
+            self.buf.extend_from_slice(ix.folded_name(id));
+            self.buf.push(b'\\');
+        } else {
+            let (s, l) = self.parent_span(ix, p);
+            self.buf.extend_from_slice(&self.arena[s..s + l]);
+            self.buf.push(b'\\');
+            if ix.is_dir(id) {
+                self.buf.extend_from_slice(ix.folded_name(id));
+                self.buf.push(b'\\');
+            }
+        }
+        &self.buf
+    }
 }
 
 #[inline]
 fn term_match(ix: &Index, t: &Term, id: u32, pc: &mut PathCache) -> bool {
+    if t.dir_path {
+        let dirp = pc.dir_full(ix, id);
+        return t.alts.iter().any(|p| p.is_match(dirp));
+    }
     if t.path {
         let full = pc.full(ix, id);
         return t.alts.iter().any(|p| p.is_match(full));
@@ -1362,6 +1393,49 @@ mod tests {
     }
 
     #[test]
+    fn dirpath_matches_directory_part_without_filename() {
+        let mut ix = Index::new();
+        let root = ix.push("D:", b"d:", None, NONE, F_DIR, 0, 0);
+        let work = ix.push("work", b"work", None, root, F_DIR, 0, 0);
+        let src = ix.push("src", b"src", None, work, F_DIR, 0, 0);
+        let f1 = ix.push("main.rs", b"main.rs", None, src, 0, 1, 1);
+        let nm = ix.push("node_modules", b"node_modules", None, work, F_DIR, 0, 0);
+        let f2 = ix.push("index.js", b"index.js", None, nm, 0, 1, 1);
+        let keep_file = ix.push("node_modules使用指南.txt", &fold("node_modules使用指南.txt"), None, work, 0, 1, 1);
+        let src_named_file = ix.push("src_backup.zip", b"src_backup.zip", None, work, 0, 1, 1);
+        let sub = ix.push("sub", b"sub", None, src, F_DIR, 0, 0);
+        let f3 = ix.push("deep.txt", b"deep.txt", None, sub, 0, 1, 1);
+
+        let run = |text: &str| -> Vec<u32> {
+            let q = Query::parse(text, false).unwrap();
+            let mut out = search(&ix, &q, &|| false).unwrap();
+            out.sort_unstable();
+            out
+        };
+        let sorted = |mut v: Vec<u32>| { v.sort_unstable(); v };
+
+        assert_eq!(run("dirpath:src"), sorted(vec![src, f1, sub, f3]),
+            "dirpath 对目录自身和子文件都按目录路径匹配，但不含文件名");
+        assert!(!run("dirpath:src").contains(&src_named_file), "文件名含 src 的 zip 不应被 dirpath 命中");
+
+        assert_eq!(run("dirpath:\\src\\"), sorted(vec![src, f1, sub, f3]),
+            "带反斜杠的目录段只匹配完整一级目录名 src");
+        assert!(!run("dirpath:node_modules").contains(&keep_file), "文件名含排除词但所在目录不含时不得误伤");
+
+        assert_eq!(run("!dirpath:node_modules"), sorted(vec![root, work, src, f1, keep_file, src_named_file, sub, f3]),
+            "!dirpath 应同时排除目录自身及其所有子文件，保留文件名含该词的正常文件");
+        assert_eq!(run("dirpath:node_modules"), sorted(vec![nm, f2]), "目录自身和子文件都匹配");
+
+        assert!(Query::is_blank("dirpath:"), "空参数应视为空查询");
+        assert!(Query::is_blank("dirpath:   "), "空白参数应视为空查询");
+        assert!(!Query::is_blank("dirpath:src"));
+        assert!(!Query::is_blank("!dirpath:src"));
+
+        let q = Query::parse("dirpath:src", false).unwrap();
+        assert!(q.terms[0].path && q.terms[0].dir_path && !q.terms[0].py && !q.terms[0].neg);
+    }
+
+    #[test]
     fn path_sort_before_ranking_uses_parent_then_name() {
         let mut ix = Index::new();
         let root = ix.push("C:", b"c:", None, NONE, F_DIR, 0, 0);
@@ -1387,6 +1461,7 @@ mod tests {
             "file:", "folder:", "file: size:>10", "ext:txt;rs", "ext:png;jpg", "dm:today", "dm:>2020-01-01",
             "dm:<2020-01-01 dm:week", "a b", "!a", "!tmp a", "dir00\\ file", "path:dir", "*.txt", "a?c", "xmwj",
             "size:1..50 dm:today", "file: folder:", "regex:^file", "!a|b",
+            "dirpath:dir", "dirpath:\\dir0", "!dirpath:dir00", "dirpath:dir*0", "regex:dirpath:^c:", "file dirpath:dir",
         ];
         for text in texts {
             for pinyin in [false, true] {

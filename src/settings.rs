@@ -84,6 +84,8 @@ struct SettingsWindow {
     pinyin: HWND,
     autostart: HWND,
     context_menu: HWND,
+    ex_hint: HWND,
+    item_excludes: Vec<String>,
     initial: Option<(Config, bool, bool)>,
     on_save: Box<dyn FnMut(Preferences) -> Result<(), String>>,
 }
@@ -290,7 +292,7 @@ impl SettingsWindow {
             self.label("排除规则（目录名或完整路径）：", IX, GROUP2_Y + 166, 380);
             self.button("添加排除目录…", BROWSE_EXCLUDES, IR - 124, GROUP2_Y + 162, 124, 26, BS_PUSHBUTTON);
             self.excludes = self.edit(&config.excludes.join("\r\n"), EXCLUDES, IX, GROUP2_Y + 194, IW, 84, true);
-            self.label("写目录名(如 node_modules)排除所有同名目录；写完整路径只排除该目录", IX, GROUP2_Y + 284, IW);
+            self.ex_hint = self.control("STATIC", "写目录名(如 node_modules)排除所有同名目录；写完整路径只排除该目录", 0, 0, 0, IX, GROUP2_Y + 284, IW, 20);
 
             self.control("BUTTON", "性能", BS_GROUPBOX as u32, 0, 0, GROUP_X, GROUP3_Y, GROUP_W, GROUP3_H);
             self.label("启动时重扫：", IX, GROUP3_Y + 28, LABEL_W);
@@ -312,7 +314,16 @@ impl SettingsWindow {
         }
     }
 
-    unsafe fn set_config(&self, config: &Config, autostart: bool, context_menu: bool) {
+    unsafe fn set_config(&mut self, config: &Config, autostart: bool, context_menu: bool) {
+        self.item_excludes = config.item_excludes.clone();
+        if !self.ex_hint.is_null() {
+            let tip = if self.item_excludes.is_empty() {
+                "写目录名(如 node_modules)排除所有同名目录；写完整路径只排除该目录".to_string()
+            } else {
+                format!("写目录名排除所有同名目录；另有 {} 项右键永久排除项（settings.ini 的 item_excludes 管理）", self.item_excludes.len())
+            };
+            unsafe { set_text(self.ex_hint, &tip); }
+        }
         unsafe {
             set_text(self.roots, &config.roots.join("\r\n"));
             set_text(self.excludes, &config.excludes.join("\r\n"));
@@ -329,6 +340,7 @@ impl SettingsWindow {
     unsafe fn read(&self) -> Result<Preferences, (String, HWND)> {
         unsafe {
             let mut config = Config::default();
+            config.set_item_excludes(self.item_excludes.clone());
             config.set_roots(lines(text(self.roots)));
             config.roots = dedup_paths(config.roots.clone());
             config.set_excludes(lines(text(self.excludes)));
@@ -537,7 +549,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// 居中在属主窗口上（属主最小化时居中在当前显示器），并限制在显示器工作区内。
-unsafe fn center_on_owner(hwnd: HWND, owner: HWND) {
+pub(crate) unsafe fn center_on_owner(hwnd: HWND, owner: HWND) {
     unsafe {
         let mut wr: RECT = std::mem::zeroed();
         if GetWindowRect(hwnd, &mut wr) == 0 {
@@ -613,6 +625,8 @@ pub fn show(
             pinyin: null_mut(),
             autostart: null_mut(),
             context_menu: null_mut(),
+            ex_hint: null_mut(),
+            item_excludes: config.item_excludes.clone(),
             initial: Some((config, autostart, context_menu)),
             on_save: Box::new(on_save),
         });

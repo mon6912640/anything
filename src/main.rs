@@ -33,6 +33,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::GUID;
 
+mod filter_dialog;
 mod settings;
 
 const CLASS: &str = "AnythingMainWindow";
@@ -76,6 +77,12 @@ const IDC_COPYNAME: usize = 2004;
 const IDC_COPYFILE: usize = 2005;
 const IDC_PROPS: usize = 2006;
 const IDC_RENAME: usize = 2007;
+const IDC_SEARCH_HERE: usize = 2008;
+const IDC_FILTER_SEARCH: usize = 2009;
+const IDC_EXCLUDE_TEMP: usize = 2010;
+const IDC_EXCLUDE_PERM: usize = 2011;
+const CHIP_CLEAR_ID: usize = 120;
+const MAX_EXCLUDE_BATCH: usize = 100;
 
 const IDT_SHOW: usize = 3001;
 const IDT_RESCAN: usize = 3002;
@@ -100,7 +107,8 @@ const HELP_TEXT: &str = "搜索语法（与 Everything 接近）：
   *.psd   a?c      通配符，匹配完整文件名
   xmwj             拼音首字母，可搜到“项目文件”
   work\\  \\src\\ *.rs   含 \\ 的词在完整路径中匹配
-  path:abc         在完整路径中匹配
+  path:abc         在完整路径中匹配（含文件名）
+  dirpath:src      只匹配目录路径部分（不含文件名，Anything 特有）
   under:D:\\Work    只搜这个目录下面（路径整体当字面量）
   regex:^a.*\\.rs$   正则表达式
   ext:png;jpg      按扩展名
@@ -119,6 +127,8 @@ const HELP_TEXT: &str = "搜索语法（与 Everything 接近）：
   F2              重命名选中项（原地编辑，Enter 确认 / Esc 取消）
   F3              显示/隐藏右侧图片预览（可拖动分隔条调宽度，双击预览图打开）
   F5              立即重建索引
+  右键结果         在此搜索(目录)/搜索所在目录(文件)、筛选搜索、临时/永久排除
+  条件卡片         显示在搜索框下方，点卡片右侧 × 删除；有卡片时 Esc 先清全部卡片
   结果可以直接拖到资源管理器或其他程序中";
 
 const CLI_TEXT: &str = "命令行工具 ae.exe（类似 Everything 的 es.exe），供脚本和第三方程序调用：
@@ -271,6 +281,35 @@ struct Preview {
     big_h: i32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ChipKind {
+    General,
+    Ext,
+    Size,
+    Time,
+    FileOnly,
+    DirOnly,
+    Other,
+    TempExclude,
+}
+
+struct FilterChip {
+    hwnd: HWND,
+    label: String,
+    query: String,
+    palette: filter_dialog::Palette,
+    kind: ChipKind,
+    temp_re: Option<String>,
+}
+
+struct NewChip {
+    label: String,
+    query: String,
+    palette: filter_dialog::Palette,
+    kind: ChipKind,
+    temp_re: Option<String>,
+}
+
 struct App {
     hwnd: HWND,
     edit: HWND,
@@ -314,6 +353,9 @@ struct App {
     /// 主窗口上次正常（非最大化）位置与大小；None 表示首次运行、启动时居中
     win_rect: Option<(i32, i32, i32, i32)>,
     pv: Preview,
+    /// 当前生效的筛选与临时排除卡片（仅内存，不落盘）；拼在搜索框关键词后一起查询
+    chips: Vec<FilterChip>,
+    chip_clear_hwnd: HWND,
 }
 
 static APP: AtomicPtr<App> = AtomicPtr::new(null_mut());
@@ -508,6 +550,8 @@ fn main() {
             line_h: 16,
             big_h: 20,
         },
+        chips: Vec::new(),
+        chip_clear_hwnd: null_mut(),
     });
     APP.store(Box::into_raw(app_box), SeqCst);
     ui_load();
@@ -597,7 +641,7 @@ fn main() {
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            if settings::handle_message(&mut msg) {
+            if settings::handle_message(&mut msg) || filter_dialog::handle_message(&mut msg) {
                 continue;
             }
             TranslateMessage(&msg);
@@ -707,6 +751,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 send(a.edit, WM_SETFONT, a.font_big as usize, 1);
                 send(a.list, WM_SETFONT, a.font as usize, 1);
                 send(a.status, WM_SETFONT, a.font as usize, 1);
+                if !a.chip_clear_hwnd.is_null() {
+                    send(a.chip_clear_hwnd, WM_SETFONT, a.font as usize, 1);
+                }
                 a.setting_cols = true;
                 for c in 0..4 {
                     let w = send(a.list, LVM_GETCOLUMNWIDTH, c, 0) as i32;
@@ -733,6 +780,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_COMMAND => {
                 let id = wp & 0xffff;
                 let code = (wp >> 16) & 0xffff;
+                let sender = lp as HWND;
+                if sender != null_mut() && code == BN_CLICKED as usize {
+                    if sender == a.chip_clear_hwnd && !a.chip_clear_hwnd.is_null() {
+                        clear_all_chips();
+                        return 0;
+                    }
+                    if let Some(pos) = a.chips.iter().position(|c| c.hwnd == sender) {
+                        chip_clicked(sender, pos);
+                        return 0;
+                    }
+                }
                 if lp as HWND == a.edit && code == EN_CHANGE as usize {
                     SetTimer(hwnd, TIMER_SEARCH, 80, None);
                     return 0;
@@ -761,6 +819,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     _ => {}
                 }
                 return 0;
+            }
+            WM_DRAWITEM => {
+                let di = &mut *(lp as *mut DRAWITEMSTRUCT);
+                if di.CtlType == ODT_BUTTON && draw_chip_item(di) {
+                    return 0;
+                }
             }
             WM_NOTIFY => return on_notify(&*(lp as *const NMHDR), lp),
             WM_APP_RESULT => {
@@ -1024,7 +1088,29 @@ unsafe fn layout() {
         let m = scale(6);
         let eh = scale(30);
         MoveWindow(a.edit, m, m, w - 2 * m, eh, 1);
-        let top = eh + 2 * m;
+        let top = if a.chips.is_empty() {
+            eh + 2 * m
+        } else {
+            let row_h = scale(26);
+            let clear_w = scale(78);
+            let y_chip = m + eh + scale(4);
+            // 「清空全部」固定在卡片栏最左侧，所有筛选/排除卡片排在它右侧统一对齐。
+            let chip_x0 = m + clear_w + scale(8);
+            let avail_chips_w = (w - m - chip_x0).max(scale(60));
+            let widths: Vec<i32> = a.chips.iter().map(|c| chip_natural_width(&c.label)).collect();
+            let (rects, bar_h) = plan_chip_layout(&widths, chip_x0, y_chip, avail_chips_w, row_h, scale(6), scale(4));
+            for (c, (x, y, cw, ch)) in a.chips.iter().zip(rects.iter()) {
+                if !c.hwnd.is_null() {
+                    MoveWindow(c.hwnd, *x, *y, *cw, *ch, 1);
+                    ShowWindow(c.hwnd, SW_SHOWNA);
+                }
+            }
+            if !a.chip_clear_hwnd.is_null() {
+                MoveWindow(a.chip_clear_hwnd, m, y_chip, clear_w, row_h, 1);
+                ShowWindow(a.chip_clear_hwnd, SW_SHOWNA);
+            }
+            y_chip + bar_h + m
+        };
         let lh = (h - top - sh).max(0);
         if a.pv.on {
             let gap = scale(6);
@@ -1215,7 +1301,10 @@ fn restore_selection(ids: &[u32], generation: u64, old: &Selection) -> Vec<(usiz
 
 fn start_search(keep: bool) {
     let a = app();
-    let text = get_text(a.edit);
+    let edit_text = get_text(a.edit);
+    let regular: Vec<&str> = a.chips.iter().filter(|c| c.kind != ChipKind::TempExclude).map(|c| c.query.as_str()).collect();
+    let temp_res: Vec<&str> = a.chips.iter().filter_map(|c| if c.kind == ChipKind::TempExclude { c.temp_re.as_deref() } else { None }).collect();
+    let text = combine_chip_query(&edit_text, &regular, &temp_res);
     // 先作废旧查询，再处理空查询，防止旧的全量结果随后返回。
     let seq = a.seq.fetch_add(1, SeqCst) + 1;
     a.last_changes = a.engine.changes.load(SeqCst);
@@ -1960,11 +2049,527 @@ fn finish_rename(info: &NMLVDISPINFOW) {
     }
 }
 
+// ---------------------------------------------------------------- 条件卡片与结果右键功能
+
+/// 把搜索框关键词与各卡片的查询条件用空格拼接成一条完整查询。
+/// 拼接完整查询：普通卡片条件各自空格 AND；所有临时排除卡合并成一条正则（只跑一次正则，排除并集不变）。
+fn combine_chip_query(edit: &str, chip_queries: &[&str], temp_res: &[&str]) -> String {
+    let mut out = String::new();
+    if !edit.trim().is_empty() {
+        out.push_str(edit.trim());
+    }
+    for q in chip_queries {
+        let q = q.trim();
+        if q.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(q);
+    }
+    let temp_valid: Vec<&str> = temp_res.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if !temp_valid.is_empty() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&format!("\"!regex:path:(?:{})\"", temp_valid.join("|")));
+    }
+    out
+}
+
+/// 单个条目精确排除的正则主体（不带 `!regex:path:` 前缀）：锚定 ^ 与 ($|\) 边界，不误伤 test2 或 a.txt.bak。
+fn exact_exclude_regex(full_path: &str) -> String {
+    let path = full_path.trim_end_matches('\\');
+    let mut esc = String::with_capacity(path.len() + 16);
+    for ch in path.chars() {
+        if matches!(ch, '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$') {
+            esc.push('\\');
+        }
+        esc.push(ch);
+    }
+    format!("^{}($|\\\\)", esc)
+}
+
+/// 纯函数卡片排布：从左到右排，超出可用宽度换行；返回每张卡的矩形和总高度。
+fn plan_chip_layout(widths: &[i32], x0: i32, y0: i32, avail_w: i32, row_h: i32, gap_x: i32, gap_y: i32) -> (Vec<(i32, i32, i32, i32)>, i32) {
+    if widths.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let mut out = Vec::with_capacity(widths.len());
+    let mut cur_x = x0;
+    let mut cur_y = y0;
+    let mut rows = 1i32;
+    for &raw_w in widths {
+        let w = raw_w.max(1);
+        if cur_x > x0 && cur_x + w > x0 + avail_w.max(1) {
+            cur_x = x0;
+            cur_y += row_h + gap_y;
+            rows += 1;
+        }
+        out.push((cur_x, cur_y, w, row_h));
+        cur_x += w + gap_x;
+    }
+    (out, rows * row_h + (rows - 1) * gap_y)
+}
+
+fn chip_natural_width(label: &str) -> i32 {
+    let a = app();
+    unsafe {
+        let dc = GetDC(a.list);
+        if dc.is_null() {
+            return scale(140);
+        }
+        let old = SelectObject(dc, a.font as HGDIOBJ);
+        let w = wide(label);
+        let mut sz: SIZE = std::mem::zeroed();
+        GetTextExtentPoint32W(dc, w.as_ptr(), (w.len() - 1) as i32, &mut sz);
+        SelectObject(dc, old);
+        ReleaseDC(a.list, dc);
+        (sz.cx + scale(36)).clamp(scale(80), scale(230))
+    }
+}
+
+fn destroy_chip_windows() {
+    let a = app();
+    unsafe {
+        for c in &mut a.chips {
+            if !c.hwnd.is_null() {
+                DestroyWindow(c.hwnd);
+                c.hwnd = null_mut();
+            }
+        }
+        if !a.chip_clear_hwnd.is_null() {
+            DestroyWindow(a.chip_clear_hwnd);
+            a.chip_clear_hwnd = null_mut();
+        }
+    }
+}
+
+fn create_chip_windows() {
+    let a = app();
+    if a.chips.is_empty() {
+        unsafe { layout(); }
+        return;
+    }
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        for i in 0..a.chips.len() {
+            let label = wide(&a.chips[i].label);
+            let hwnd = CreateWindowExW(
+                0,
+                wide("BUTTON").as_ptr(),
+                label.as_ptr(),
+                WS_CHILD | BS_OWNERDRAW as u32,
+                0,
+                0,
+                0,
+                0,
+                a.hwnd,
+                (CHIP_CLEAR_ID + 100 + i) as HMENU,
+                hinst,
+                null(),
+            );
+            a.chips[i].hwnd = hwnd;
+        }
+        let clear_txt = wide("清空全部");
+        a.chip_clear_hwnd = CreateWindowExW(
+            0,
+            wide("BUTTON").as_ptr(),
+            clear_txt.as_ptr(),
+            WS_CHILD | BS_PUSHBUTTON as u32,
+            0,
+            0,
+            0,
+            0,
+            a.hwnd,
+            CHIP_CLEAR_ID as HMENU,
+            hinst,
+            null(),
+        );
+        if !a.chip_clear_hwnd.is_null() {
+            send(a.chip_clear_hwnd, WM_SETFONT, a.font as usize, 1);
+        }
+        layout();
+    }
+}
+
+/// 搜索框里哪些条件前缀会被某类槽位卡覆盖（与 Query::parse 的覆盖字段一致）。
+fn prefixes_for_chip_kind(kind: ChipKind) -> &'static [&'static str] {
+    match kind {
+        ChipKind::Ext => &["ext:"],
+        ChipKind::Size => &["size:"],
+        ChipKind::Time => &["dm:", "datemodified:"],
+        ChipKind::FileOnly | ChipKind::DirOnly => &["file:", "files:", "folder:", "dir:", "folders:"],
+        _ => &[],
+    }
+}
+
+/// 按查询分词规则（引号内空白不切分、原 token 保留引号）移除搜索框里会被覆盖的条件词，返回 (新文本, 被移除的原词列表)。
+fn flush_query_token(text: &str, start: &mut Option<usize>, end: usize, prefixes: &[&str], kept: &mut Vec<String>, removed: &mut Vec<String>) {
+    if let Some(s) = start.take() {
+        if end <= s {
+            return;
+        }
+        let raw = &text[s..end];
+        let unq: String = raw.chars().filter(|&c| c != '"').collect();
+        let body = unq.strip_prefix('!').filter(|r| !r.is_empty()).unwrap_or(&unq);
+        let lower = body.to_ascii_lowercase();
+        if prefixes.iter().any(|p| lower.starts_with(p)) {
+            removed.push(raw.to_string());
+        } else {
+            kept.push(raw.to_string());
+        }
+    }
+}
+
+fn strip_matching_tokens(text: &str, prefixes: &[&str]) -> (String, Vec<String>) {
+    if prefixes.is_empty() {
+        return (text.trim().to_string(), Vec::new());
+    }
+    let mut kept: Vec<String> = Vec::new();
+    let mut removed: Vec<String> = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut in_q = false;
+    for (i, ch) in text.char_indices() {
+        if ch == '"' {
+            in_q = !in_q;
+        }
+        if !in_q && ch.is_whitespace() {
+            flush_query_token(text, &mut start, i, prefixes, &mut kept, &mut removed);
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    flush_query_token(text, &mut start, text.len(), prefixes, &mut kept, &mut removed);
+    (kept.join(" "), removed)
+}
+
+fn ext_list_from_query(q: &str) -> Vec<String> {
+    q.strip_prefix("ext:").unwrap_or(q).split(';').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
+}
+
+/// 纯数据层槽位规则（不碰窗口句柄）：
+/// 扩展名合并成一张（OR）；大小、时间同类替换；只看文件/只看文件夹互斥替换；其余卡片按条件去重叠加。
+fn apply_chip_slots(chips: &mut Vec<FilterChip>, incoming: Vec<FilterChip>) -> bool {
+    let before: Vec<(String, String, ChipKind)> = chips.iter().map(|c| (c.label.clone(), c.query.clone(), c.kind)).collect();
+    for inc in incoming {
+        match inc.kind {
+            ChipKind::Ext => {
+                let mut exts = Vec::new();
+                for c in chips.iter().filter(|c| c.kind == ChipKind::Ext) {
+                    for e in ext_list_from_query(&c.query) {
+                        if !exts.iter().any(|x: &String| x.eq_ignore_ascii_case(&e)) {
+                            exts.push(e);
+                        }
+                    }
+                }
+                for e in ext_list_from_query(&inc.query) {
+                    if !exts.iter().any(|x: &String| x.eq_ignore_ascii_case(&e)) {
+                        exts.push(e);
+                    }
+                }
+                chips.retain(|c| c.kind != ChipKind::Ext);
+                if !exts.is_empty() {
+                    chips.push(FilterChip {
+                        hwnd: null_mut(),
+                        label: format!("扩展名：{}", exts.join(", ")),
+                        query: format!("ext:{}", exts.join(";")),
+                        palette: inc.palette,
+                        kind: ChipKind::Ext,
+                        temp_re: None,
+                    });
+                }
+            }
+            ChipKind::Size | ChipKind::Time => {
+                chips.retain(|c| c.kind != inc.kind);
+                chips.push(inc);
+            }
+            ChipKind::FileOnly | ChipKind::DirOnly => {
+                chips.retain(|c| c.kind != ChipKind::FileOnly && c.kind != ChipKind::DirOnly);
+                chips.push(inc);
+            }
+            _ => {
+                if !chips.iter().any(|c| c.query == inc.query) {
+                    chips.push(inc);
+                }
+            }
+        }
+    }
+    let after: Vec<(String, String, ChipKind)> = chips.iter().map(|c| (c.label.clone(), c.query.clone(), c.kind)).collect();
+    before != after
+}
+
+fn add_chips(items: Vec<NewChip>) {
+    if items.is_empty() {
+        return;
+    }
+    let a = app();
+    destroy_chip_windows();
+    let incoming: Vec<FilterChip> = items.into_iter().map(|n| FilterChip {
+        hwnd: null_mut(),
+        label: n.label,
+        query: n.query.trim().to_string(),
+        palette: n.palette,
+        kind: n.kind,
+        temp_re: n.temp_re,
+    }).collect();
+    let changed = apply_chip_slots(&mut a.chips, incoming);
+    create_chip_windows();
+    if changed {
+        start_search(true);
+    }
+}
+
+fn remove_chip_at(pos: usize) {
+    let a = app();
+    if pos >= a.chips.len() {
+        return;
+    }
+    destroy_chip_windows();
+    a.chips.remove(pos);
+    create_chip_windows();
+    start_search(true);
+}
+
+fn clear_all_chips() {
+    let a = app();
+    if a.chips.is_empty() {
+        return;
+    }
+    destroy_chip_windows();
+    a.chips.clear();
+    create_chip_windows();
+    start_search(true);
+}
+
+/// Esc 递进逻辑：有卡片先清全部卡片（保留搜索框关键词）→ 无卡片清空搜索框 → 再按隐藏窗口。
+fn esc_pressed() {
+    let a = app();
+    if !a.chips.is_empty() {
+        unsafe { KillTimer(a.hwnd, TIMER_SEARCH); }
+        clear_all_chips();
+    } else if unsafe { GetWindowTextLengthW(a.edit) } > 0 {
+        unsafe { SetWindowTextW(a.edit, wide("").as_ptr()); }
+    } else {
+        unsafe { ShowWindow(a.hwnd, SW_HIDE); }
+    }
+}
+
+fn chip_clicked(hwnd: HWND, pos: usize) {
+    unsafe {
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut rc);
+        let mut pt: POINT = std::mem::zeroed();
+        GetCursorPos(&mut pt);
+        ScreenToClient(hwnd, &mut pt);
+        if pt.x >= rc.right - scale(24) {
+            remove_chip_at(pos);
+        }
+    }
+}
+
+fn draw_chip_item(di: &mut DRAWITEMSTRUCT) -> bool {
+    let a = app();
+    let Some(chip) = a.chips.iter().find(|c| c.hwnd == di.hwndItem) else { return false };
+    unsafe {
+        let dc = di.hDC;
+        FillRect(dc, &di.rcItem, GetSysColorBrush(COLOR_WINDOW));
+        let mut r = di.rcItem;
+        r.left += scale(1);
+        r.right -= scale(1);
+        r.top += scale(1);
+        r.bottom -= scale(1);
+        let pressed = di.itemState & ODS_SELECTED != 0;
+        let pal = filter_dialog::active_palette(chip.palette, pressed);
+        let (bg, border, fg) = (pal.bg, pal.border, pal.fg);
+        let br = CreateSolidBrush(bg);
+        let pen = CreatePen(PS_SOLID, 1, border);
+        let old_b = SelectObject(dc, br as HGDIOBJ);
+        let old_p = SelectObject(dc, pen as HGDIOBJ);
+        RoundRect(dc, r.left, r.top, r.right, r.bottom, scale(14), scale(14));
+        SelectObject(dc, old_b);
+        SelectObject(dc, old_p);
+        DeleteObject(br as HGDIOBJ);
+        DeleteObject(pen as HGDIOBJ);
+
+        let old_font = SelectObject(dc, a.font as HGDIOBJ);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, fg);
+        let mut tr = RECT { left: r.left + scale(9), top: r.top, right: r.right - scale(22), bottom: r.bottom };
+        let mut tw = wide(&chip.label);
+        DrawTextW(dc, tw.as_mut_ptr(), -1, &mut tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        SetTextColor(dc, 0x006E6E6E);
+        let mut cr = RECT { left: r.right - scale(21), top: r.top, right: r.right - scale(3), bottom: r.bottom };
+        let mut xx = wide("×");
+        DrawTextW(dc, xx.as_mut_ptr(), -1, &mut cr, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        SelectObject(dc, old_font);
+    }
+    true
+}
+
+fn context_target_row() -> Option<usize> {
+    let a = app();
+    unsafe {
+        if selected_count() == 0 {
+            return None;
+        }
+        let f = focused_index();
+        if f >= 0 && (f as usize) < a.results.len()
+            && send(a.list, LVM_GETITEMSTATE, f as usize, LVIS_SELECTED as isize) & LVIS_SELECTED as isize != 0
+        {
+            return Some(f as usize);
+        }
+        selected_rows(1).into_iter().next()
+    }
+}
+
+/// 返回 (完整路径, 名称, 是否目录)；索引代数不一致时返回 None。
+fn row_item_info(row: usize) -> Option<(String, String, bool)> {
+    let a = app();
+    if row >= a.results.len() {
+        return None;
+    }
+    let ix = a.engine.index.read().unwrap();
+    if a.res_gen != a.engine.generation.load(SeqCst) {
+        return None;
+    }
+    let id = a.results[row];
+    if id as usize >= ix.len() || ix.is_deleted(id) {
+        return None;
+    }
+    Some((ix.full_path(id), ix.name(id).to_string(), ix.is_dir(id)))
+}
+
+fn action_search_here() {
+    let Some(row) = context_target_row() else { return };
+    let Some((full, _, is_dir)) = row_item_info(row) else { return };
+    let dir = if is_dir {
+        full
+    } else {
+        let (d, _) = split_parent(&full);
+        if d.is_empty() { full } else { d.to_string() }
+    };
+    let a = app();
+    unsafe {
+        set_search_text(a.edit, &dir_query(&dir));
+        KillTimer(a.hwnd, TIMER_SEARCH);
+    }
+    start_search(false);
+}
+
+fn action_filter_search() {
+    filter_dialog::show(app().hwnd, app().font, |label, cond, preset| {
+        let a = app();
+        let kind = match preset {
+            filter_dialog::Preset::Ext => ChipKind::Ext,
+            filter_dialog::Preset::Size => ChipKind::Size,
+            filter_dialog::Preset::Time => ChipKind::Time,
+            filter_dialog::Preset::FileOnly => ChipKind::FileOnly,
+            filter_dialog::Preset::DirOnly => ChipKind::DirOnly,
+            filter_dialog::Preset::General => ChipKind::General,
+            _ => ChipKind::Other,
+        };
+        // 搜索框里已有会被本卡覆盖的条件时，先列出具体条件让用户确认是否替换。
+        let prefixes = prefixes_for_chip_kind(kind);
+        if !prefixes.is_empty() {
+            let edit_text = get_text(a.edit);
+            let (cleaned, removed) = strip_matching_tokens(&edit_text, prefixes);
+            if !removed.is_empty() {
+                let prompt = format!(
+                    "搜索框中已有以下同名条件：\n\n{}\n\n添加这张筛选卡片会替换它们。是否继续？",
+                    removed.join("  ")
+                );
+                if unsafe { MessageBoxW(a.hwnd, wide(&prompt).as_ptr(), wide("替换搜索条件").as_ptr(), MB_YESNO | MB_ICONQUESTION) } != IDYES {
+                    unsafe { SetFocus(a.edit); }
+                    return;
+                }
+                unsafe {
+                    set_search_text(a.edit, &cleaned);
+                    KillTimer(a.hwnd, TIMER_SEARCH);
+                }
+            }
+        }
+        add_chips(vec![NewChip {
+            label,
+            query: cond,
+            palette: filter_dialog::preset_palette(preset),
+            kind,
+            temp_re: None,
+        }]);
+        unsafe { SetFocus(a.edit); }
+    });
+}
+
+fn action_exclude(permanent: bool) {
+    let a = app();
+    let n = selected_count();
+    if n == 0 {
+        return;
+    }
+    if n > MAX_EXCLUDE_BATCH {
+        message_box(
+            &format!("一次最多排除 {} 项（当前选中了 {} 项）。", MAX_EXCLUDE_BATCH, group_digits(n as u64)),
+            TITLE,
+            MB_ICONINFORMATION,
+        );
+        return;
+    }
+    let rows = selected_rows(n);
+    let mut targets = Vec::with_capacity(rows.len());
+    {
+        let ix = a.engine.index.read().unwrap();
+        if a.res_gen != a.engine.generation.load(SeqCst) {
+            return;
+        }
+        for r in rows {
+            if r >= a.results.len() {
+                continue;
+            }
+            let id = a.results[r];
+            if id as usize >= ix.len() || ix.is_deleted(id) {
+                continue;
+            }
+            targets.push((ix.full_path(id), ix.name(id).to_string()));
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    if !permanent {
+        let items = targets.into_iter().map(|(p, name)| NewChip {
+            label: format!("排除：{name}"),
+            query: format!("\"!regex:path:{}\"", exact_exclude_regex(&p)),
+            palette: filter_dialog::TEMP_EXCLUDE_PALETTE,
+            kind: ChipKind::TempExclude,
+            temp_re: Some(exact_exclude_regex(&p)),
+        }).collect();
+        add_chips(items);
+        return;
+    }
+    let mut cfg = (*a.engine.cfg()).clone();
+    let mut list = cfg.item_excludes.clone();
+    for (p, _) in &targets {
+        list.push(p.clone());
+    }
+    cfg.set_item_excludes(list);
+    if let Err(e) = cfg.save() {
+        message_box(&format!("保存永久排除规则失败：{e}"), TITLE, MB_ICONWARNING);
+        return;
+    }
+    a.engine.apply_config();
+    start_search(true);
+}
+
 fn context_menu() {
     // 路径等选定命令后再取，并且按命令决定取多少：弹菜单前不必为大量选中项拼路径
     if selected_count() == 0 {
         return;
     }
+    let here_label = match context_target_row().and_then(row_item_info) {
+        Some((_, _, true)) => "在此搜索(&S)",
+        _ => "搜索所在目录(&S)",
+    };
     unsafe {
         let m = CreatePopupMenu();
         let add = |id: usize, s: &str| {
@@ -1973,9 +2578,15 @@ fn context_menu() {
         add(IDC_OPEN, "打开(&O)\tEnter");
         add(IDC_FOLDER, "打开所在文件夹(&F)\tCtrl+Enter");
         AppendMenuW(m, MF_SEPARATOR, 0, null());
+        add(IDC_SEARCH_HERE, here_label);
+        add(IDC_FILTER_SEARCH, "筛选搜索(&I)…");
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
         add(IDC_COPYPATH, "复制完整路径(&C)\tCtrl+C");
         add(IDC_COPYNAME, "复制文件名(&N)");
         add(IDC_COPYFILE, "复制文件(&Y)\tCtrl+Shift+C");
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
+        add(IDC_EXCLUDE_TEMP, "排除该项（临时）(&E)");
+        add(IDC_EXCLUDE_PERM, "排除该项（永久）(&P)");
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         add(IDC_RENAME, "重命名(&M)\tF2");
         add(IDC_PROPS, "属性(&R)");
@@ -1988,8 +2599,8 @@ fn context_menu() {
         let max = match cmd {
             IDC_OPEN | IDC_FOLDER => MAX_OPEN,
             IDC_PROPS => 1,
-            IDC_RENAME => {
-                start_rename();
+            IDC_RENAME | IDC_SEARCH_HERE | IDC_FILTER_SEARCH | IDC_EXCLUDE_TEMP | IDC_EXCLUDE_PERM => {
+                on_command(cmd);
                 return;
             }
             IDC_COPYPATH | IDC_COPYNAME | IDC_COPYFILE if transfer_allowed() => MAX_TRANSFER,
@@ -2116,7 +2727,8 @@ fn on_notify(h: &NMHDR, lp: LPARAM) -> LRESULT {
                         }
                     }
                     VK_A if ctrl_down() => set_item_state(-1, LVIS_SELECTED, LVIS_SELECTED),
-                    VK_ESCAPE | VK_BACK => {
+                    VK_ESCAPE => esc_pressed(),
+                    VK_BACK => {
                         SetFocus(a.edit);
                     }
                     VK_UP if focused_index() <= 0 => {
@@ -2166,11 +2778,7 @@ unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _
                     return 0;
                 }
                 VK_ESCAPE => {
-                    if GetWindowTextLengthW(h) > 0 {
-                        SetWindowTextW(h, wide("").as_ptr());
-                    } else {
-                        ShowWindow(a.hwnd, SW_HIDE);
-                    }
+                    esc_pressed();
                     return 0;
                 }
                 VK_A if ctrl_down() => {
@@ -2905,6 +3513,10 @@ fn apply_preferences(prefs: settings::Preferences) -> Result<(), String> {
 fn on_command(id: usize) {
     let a = app();
     match id {
+        IDC_SEARCH_HERE => action_search_here(),
+        IDC_FILTER_SEARCH => action_filter_search(),
+        IDC_EXCLUDE_TEMP => action_exclude(false),
+        IDC_EXCLUDE_PERM => action_exclude(true),
         IDM_RESCAN | IDT_RESCAN => {
             if a.engine.scanning.load(SeqCst) {
                 message_box("正在建立索引，请稍候。", TITLE, MB_ICONINFORMATION);

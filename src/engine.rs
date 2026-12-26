@@ -206,7 +206,8 @@ impl Engine {
         let reindex = force_rescan
             || previous.roots != next.roots
             || previous.ex_paths != next.ex_paths
-            || previous.ex_names != next.ex_names;
+            || previous.ex_names != next.ex_names
+            || previous.item_ex_fold != next.item_ex_fold;
         *self.cfg.write().unwrap() = Arc::new(next);
         if !reindex {
             return;
@@ -508,11 +509,13 @@ impl Engine {
     }
 
     pub fn search(&self, text: &str, col: SortCol, desc: bool, cancel: &(dyn Fn() -> bool + Sync)) -> Result<Option<Hits>, String> {
-        let q = Query::parse(text, self.cfg().pinyin)?;
+        let cfg = self.cfg();
+        let q = Query::parse(text, cfg.pinyin)?;
         let t = Instant::now();
         let ix = self.index.read().unwrap();
         let generation = self.generation.load(SeqCst);
         let Some(mut ids) = query::search(&ix, &q, cancel) else { return Ok(None) };
+        filter_item_excludes(&cfg, &ix, &mut ids);
         if cancel() {
             return Ok(None);
         }
@@ -523,11 +526,13 @@ impl Engine {
     /// 分页专用：只保证 ids[..min(k, ids.len())] 与完整排序后的前缀逐元素相同，ids.len() 仍是精确命中总数。
     /// k == 0 时不排序（调用方不会读任何元素，只要总数）。界面列表滚动需要完整有序结果，仍用 search。
     pub fn search_top_k(&self, text: &str, col: SortCol, desc: bool, k: usize, cancel: &(dyn Fn() -> bool + Sync)) -> Result<Option<Hits>, String> {
-        let q = Query::parse(text, self.cfg().pinyin)?;
+        let cfg = self.cfg();
+        let q = Query::parse(text, cfg.pinyin)?;
         let t = Instant::now();
         let ix = self.index.read().unwrap();
         let generation = self.generation.load(SeqCst);
         let Some(mut ids) = query::search(&ix, &q, cancel) else { return Ok(None) };
+        filter_item_excludes(&cfg, &ix, &mut ids);
         if cancel() {
             return Ok(None);
         }
@@ -536,6 +541,20 @@ impl Engine {
         }
         Ok(Some(Hits { ids, generation, millis: t.elapsed().as_secs_f64() * 1000.0 }))
     }
+}
+
+/// 永久排除项在结果生成后、排序/分页截断前过滤：既保证界面立即看不到，也保证 IPC 总数与分页前缀一致。
+pub(crate) fn filter_item_excludes(cfg: &Config, ix: &Index, ids: &mut Vec<u32>) {
+    if cfg.item_ex_fold.is_empty() || ids.is_empty() {
+        return;
+    }
+    let mut buf = Vec::new();
+    ids.retain(|&id| {
+        if id as usize >= ix.len() || ix.is_deleted(id) {
+            return true;
+        }
+        !cfg.is_item_excluded_buf(&ix.full_path(id), &mut buf)
+    });
 }
 
 /// 估算每个根目录在旧索引中的存活条目数和名字字节数，作为重扫预分配提示（不含已删除及未存活子项）。
