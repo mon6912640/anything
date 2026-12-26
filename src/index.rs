@@ -590,7 +590,9 @@ impl Index {
         for (k, &d) in dirs.iter().enumerate() {
             slot[d as usize] = k as u32;
         }
-        let mut paths: Vec<Vec<u8>> = vec![Vec::new(); dirs.len()];
+        // 所有目录完整路径拼进一块 arena，避免每个目录一个 Vec 和逐级字符串 clone
+        let mut arena: Vec<u8> = Vec::new();
+        let mut ranges: Vec<(usize, usize)> = vec![(0, 0); dirs.len()];
         let mut done = vec![false; dirs.len()];
         let mut stack: Vec<u32> = Vec::new();
         for k in 0..dirs.len() {
@@ -614,18 +616,34 @@ impl Index {
             for &s in stack.iter().rev() {
                 let d = dirs[s as usize];
                 let p = self.parent[d as usize];
-                let mut v = if p != NONE && slot[p as usize] != NONE { paths[slot[p as usize] as usize].clone() } else { Vec::new() };
-                if !v.is_empty() {
-                    v.push(b'\\');
+                let (ps, pe) = if p != NONE && slot[p as usize] != NONE {
+                    ranges[slot[p as usize] as usize]
+                } else {
+                    (0, 0)
+                };
+                let plen = pe - ps;
+                let start = arena.len();
+                if plen > 0 {
+                    arena.resize(start + plen, 0);
+                    // 父路径在 arena 中已写入且位于新追加区间之前，源与目标不相交
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(arena.as_ptr().add(ps), arena.as_mut_ptr().add(start), plen);
+                    }
+                    arena.push(b'\\');
                 }
-                v.extend_from_slice(self.folded_name(d));
-                paths[s as usize] = v;
+                arena.extend_from_slice(self.folded_name(d));
+                ranges[s as usize] = (start, arena.len());
                 done[s as usize] = true;
             }
         }
         let mut order: Vec<u32> = (0..dirs.len() as u32).collect();
-        order.par_sort_unstable_by(|&a, &b| paths[a as usize].cmp(&paths[b as usize]));
-        drop(paths);
+        order.par_sort_unstable_by(|&a, &b| {
+            let (a0, a1) = ranges[a as usize];
+            let (b0, b1) = ranges[b as usize];
+            arena[a0..a1].cmp(&arena[b0..b1])
+        });
+        drop(ranges);
+        drop(arena);
         let mut dir_rank = vec![0u32; dirs.len()];
         for (r, &s) in order.iter().enumerate() {
             dir_rank[s as usize] = r as u32;
@@ -683,5 +701,100 @@ impl Index {
             + self.order_name.capacity() * 4
             + self.order_path.capacity() * 4
             + self.path_dirty.capacity() * 8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::fold;
+
+    /// 原 Vec<Vec<u8>> 版本对照实现，验证输出名次逐位一致
+    fn legacy_compute_ranks(ix: &Index) -> (Vec<u32>, Vec<u32>) {
+        let n = ix.len();
+        let mut ids: Vec<u32> = (0..n as u32).collect();
+        ids.par_sort_unstable_by(|&a, &b| ix.folded_name(a).cmp(ix.folded_name(b)).then(a.cmp(&b)));
+        let mut rank_name = vec![0u32; n];
+        for (r, &i) in ids.iter().enumerate() {
+            rank_name[i as usize] = r as u32;
+        }
+        let dirs: Vec<u32> = (0..n as u32).filter(|&i| ix.flags[i as usize] & F_DIR != 0).collect();
+        let mut slot = vec![NONE; n];
+        for (k, &d) in dirs.iter().enumerate() {
+            slot[d as usize] = k as u32;
+        }
+        let mut paths: Vec<Vec<u8>> = vec![Vec::new(); dirs.len()];
+        let mut done = vec![false; dirs.len()];
+        let mut stack: Vec<u32> = Vec::new();
+        for k in 0..dirs.len() {
+            if done[k] { continue; }
+            stack.clear();
+            let mut x = dirs[k];
+            loop {
+                let s = slot[x as usize];
+                if s == NONE || done[s as usize] || stack.len() > MAX_DEPTH { break; }
+                stack.push(s);
+                let p = ix.parent[x as usize];
+                if p == NONE { break; }
+                x = p;
+            }
+            for &s in stack.iter().rev() {
+                let d = dirs[s as usize];
+                let p = ix.parent[d as usize];
+                let mut v = if p != NONE && slot[p as usize] != NONE { paths[slot[p as usize] as usize].clone() } else { Vec::new() };
+                if !v.is_empty() { v.push(b'\\'); }
+                v.extend_from_slice(ix.folded_name(d));
+                paths[s as usize] = v;
+                done[s as usize] = true;
+            }
+        }
+        let mut order: Vec<u32> = (0..dirs.len() as u32).collect();
+        order.par_sort_unstable_by(|&a, &b| paths[a as usize].cmp(&paths[b as usize]));
+        drop(paths);
+        let mut dir_rank = vec![0u32; dirs.len()];
+        for (r, &s) in order.iter().enumerate() {
+            dir_rank[s as usize] = r as u32;
+        }
+        let keys: Vec<u64> = (0..n)
+            .map(|i| {
+                let p = ix.parent[i];
+                let hi = if p == NONE || slot[p as usize] == NONE { 0 } else { dir_rank[slot[p as usize] as usize] as u64 + 1 };
+                (hi << 32) | rank_name[i] as u64
+            })
+            .collect();
+        ids.par_sort_unstable_by_key(|&i| keys[i as usize]);
+        let mut rank_path = vec![0u32; n];
+        for (r, &i) in ids.iter().enumerate() {
+            rank_path[i as usize] = r as u32;
+        }
+        (rank_name, rank_path)
+    }
+
+    #[test]
+    fn compute_ranks_arena_matches_legacy_bit_for_bit() {
+        for seed in 1..20u32 {
+            let mut ix = Index::new();
+            let mut state = seed as u64 * 99991 + 7;
+            let mut rnd = |n: usize| { state = state.wrapping_mul(6364136223846793005).wrapping_add(1); ((state >> 32) as usize) % n };
+            let names = ["a", "A", "a b", "a-b", "a.b", "My", "My Docs", "0", "中", "中文 目录", "d1", "d10"];
+            let mut dirs = vec![ix.push("C:", b"c:", None, NONE, F_DIR, 0, 0)];
+            for _ in 0..300 {
+                let p = dirs[rnd(dirs.len())];
+                let nm = names[rnd(names.len())];
+                // 允许跨父同名甚至极端同父同折叠名（测试并列名次稳定性）
+                let id = ix.push_nomap(nm, &fold(nm), None, p, F_DIR, 0, 1);
+                dirs.push(id);
+            }
+            for _ in 0..500 {
+                let p = dirs[rnd(dirs.len())];
+                let nm = names[rnd(names.len())];
+                ix.push_nomap(nm, &fold(nm), None, p, 0, 1, 1);
+            }
+            ix.mark_deleted(dirs[5]);
+            let got = ix.compute_ranks();
+            let want = legacy_compute_ranks(&ix);
+            assert_eq!(got.0, want.0, "rank_name 不一致 seed={seed}");
+            assert_eq!(got.1, want.1, "rank_path 不一致 seed={seed}");
+        }
     }
 }
