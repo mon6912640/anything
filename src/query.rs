@@ -16,8 +16,6 @@
 //!   "a b"          引号包住含空格的词
 //! 汉字文件名可用拼音首字母搜索：xmwj -> 项目文件
 
-use std::collections::HashMap;
-
 use memchr::memmem::Finder;
 use rayon::prelude::*;
 use regex::bytes::{Regex, RegexBuilder};
@@ -415,47 +413,139 @@ pub fn glob_match(p: &[u8], s: &[u8]) -> bool {
     pi == p.len()
 }
 
-/// 每个线程一份：目录完整路径缓存（折叠后）
+/// 单次搜索内共享的目录折叠路径扁平表：所有目录路径拼进一块 arena，按条目 ID 存 (起点, 长度)。
+/// 生命周期仅限一次 search 调用，查完即弃，不存在跨查询缓存失效问题。
 #[derive(Default)]
-struct PathCache {
-    dirs: HashMap<u32, Vec<u8>>,
+struct DirPaths {
+    arena: Vec<u8>,
+    starts: Vec<u32>,  // 按 dirs 升序的段起止偏移，长度 m+1
+    slot_of: Vec<u32>, // 条目 ID -> dirs 下标，u32::MAX 表示非目录
+}
+
+impl DirPaths {
+    #[inline(never)]
+    fn build(ix: &Index) -> DirPaths {
+        let n = ix.len();
+        if n == 0 {
+            return DirPaths::default();
+        }
+        let mut dirs: Vec<u32> = (0..n as u32).into_par_iter().filter(|&i| ix.flags[i as usize] & F_DIR != 0).collect();
+        dirs.par_sort_unstable();
+        let m = dirs.len();
+        if m == 0 {
+            return DirPaths { arena: Vec::new(), starts: vec![0], slot_of: Vec::new() };
+        }
+        const DCH: usize = 2048;
+        struct Part {
+            arena: Vec<u8>,
+            lens: Vec<u32>,
+        }
+        let parts: Vec<Part> = (0..m.div_ceil(DCH))
+            .into_par_iter()
+            .map(|c| {
+                let a = c * DCH;
+                let b = (a + DCH).min(m);
+                let mut arena = Vec::with_capacity((b - a) * 48);
+                let mut lens = Vec::with_capacity(b - a);
+                let mut chain = Vec::new();
+                for &d in &dirs[a..b] {
+                    chain.clear();
+                    let mut x = d;
+                    while x != NONE && chain.len() < 4096 {
+                        chain.push(x);
+                        x = ix.parent[x as usize];
+                    }
+                    let start = arena.len();
+                    for &node in chain.iter().rev() {
+                        if arena.len() > start {
+                            arena.push(b'\\');
+                        }
+                        arena.extend_from_slice(ix.folded_name(node));
+                    }
+                    lens.push((arena.len() - start) as u32);
+                }
+                Part { arena, lens }
+            })
+            .collect();
+
+        let total: usize = parts.iter().map(|p| p.arena.len()).sum();
+        let mut arena = Vec::with_capacity(total);
+        let mut starts = Vec::with_capacity(m + 1);
+        let mut slot_of = vec![u32::MAX; n];
+        let mut pos = 0usize;
+        starts.push(0u32);
+        for part in &parts {
+            arena.extend_from_slice(&part.arena);
+            for &len in &part.lens {
+                let last = *starts.last().unwrap();
+                starts.push(last + len);
+                slot_of[dirs[pos] as usize] = pos as u32;
+                pos += 1;
+            }
+        }
+        drop(parts);
+        DirPaths { arena, starts, slot_of }
+    }
+
+    #[inline]
+    fn get(&self, d: u32) -> Option<&[u8]> {
+        let slot = *self.slot_of.get(d as usize)?;
+        if slot == u32::MAX {
+            return None;
+        }
+        let s = slot as usize;
+        let span = self.starts.get(s..s.checked_add(2)?)?;
+        self.arena.get(span[0] as usize..span[1] as usize)
+    }
+}
+
+/// 拼完整路径用的临时缓冲：引用共享目录表，目录路径直接切片 arena，非目录父项走 chain 兜底拼接。
+struct PathCache<'a> {
+    paths: &'a DirPaths,
+    chain: Vec<u32>,
     buf: Vec<u8>,
 }
 
-fn dir_path<'c>(ix: &Index, d: u32, dirs: &'c mut HashMap<u32, Vec<u8>>) -> &'c [u8] {
-    if !dirs.contains_key(&d) {
-        let mut chain = Vec::new();
-        let mut x = d;
-        while x != NONE && !dirs.contains_key(&x) && chain.len() < 4096 {
-            chain.push(x);
-            x = ix.parent[x as usize];
-        }
-        let mut base: Vec<u8> = if x == NONE { Vec::new() } else { dirs.get(&x).cloned().unwrap_or_default() };
-        for &c in chain.iter().rev() {
-            if !base.is_empty() {
-                base.push(b'\\');
-            }
-            base.extend_from_slice(ix.folded_name(c));
-            dirs.insert(c, base.clone());
-        }
+impl<'a> PathCache<'a> {
+    fn new(paths: &'a DirPaths) -> PathCache<'a> {
+        PathCache { paths, chain: Vec::new(), buf: Vec::new() }
     }
-    dirs.get(&d).map(|v| v.as_slice()).unwrap_or(&[])
-}
 
-impl PathCache {
     fn full(&mut self, ix: &Index, id: u32) -> &[u8] {
+        let paths = self.paths;
         let p = ix.parent[id as usize];
         self.buf.clear();
         if p == NONE {
             self.buf.extend_from_slice(ix.folded_name(id));
             self.buf.push(b'\\');
-        } else {
-            let d = dir_path(ix, p, &mut self.dirs);
+        } else if let Some(d) = paths.get(p) {
             self.buf.extend_from_slice(d);
             self.buf.push(b'\\');
             self.buf.extend_from_slice(ix.folded_name(id));
+        } else {
+            self.full_fallback(ix, p, id);
         }
         &self.buf
+    }
+
+    /// 非目录父项的兜底拼接（正常目录不会走到）：标冷且禁内联，避免撑大 full→term_match→test 热内联链。
+    #[cold]
+    #[inline(never)]
+    fn full_fallback(&mut self, ix: &Index, p: u32, id: u32) {
+        self.chain.clear();
+        let mut x = p;
+        while x != NONE && self.chain.len() < 4096 {
+            self.chain.push(x);
+            x = ix.parent[x as usize];
+        }
+        for i in (0..self.chain.len()).rev() {
+            if !self.buf.is_empty() {
+                self.buf.push(b'\\');
+            }
+            self.buf.extend_from_slice(ix.folded_name(self.chain[i]));
+        }
+        self.buf.push(b'\\');
+        self.buf.extend_from_slice(ix.folded_name(id));
     }
 }
 
@@ -655,6 +745,12 @@ pub fn search(ix: &Index, q: &Query, cancel: &(dyn Fn() -> bool + Sync)) -> Opti
         })
         .map(|(k, _)| k);
 
+    let has_path = q.terms.iter().any(|t| t.path);
+    let paths = if has_path { DirPaths::build(ix) } else { DirPaths::default() };
+    if cancel() {
+        return None;
+    }
+
     const FCH: usize = 1 << 14;
     let filtered: Vec<u32> = if let Some(k) = driver {
         let t = &q.terms[k];
@@ -668,7 +764,7 @@ pub fn search(ix: &Index, q: &Query, cancel: &(dyn Fn() -> bool + Sync)) -> Opti
         cands
             .par_chunks(FCH)
             .map(|chunk| {
-                let mut pc = PathCache::default();
+                let mut pc = PathCache::new(&paths);
                 if cancel() {
                     return Vec::new();
                 }
@@ -677,12 +773,12 @@ pub fn search(ix: &Index, q: &Query, cancel: &(dyn Fn() -> bool + Sync)) -> Opti
             .flatten_iter()
             .collect()
     } else {
-        // 没有可用的驱动词：全表过滤。路径条件需要拼路径，块大一点以复用缓存
+        // 没有可用的驱动词：全表过滤。路径条件直接查上面建好的共享 DirPaths 表
         let ch = if q.terms.iter().any(|t| t.path) { (n / rayon::current_num_threads().max(1)).max(FCH) } else { FCH * 4 };
         (0..n.div_ceil(ch.max(1)))
             .into_par_iter()
             .map(|c| {
-                let mut pc = PathCache::default();
+                let mut pc = PathCache::new(&paths);
                 if cancel() {
                     return Vec::new();
                 }
@@ -1052,11 +1148,12 @@ mod tests {
             "dm:<2020-01-01 dm:week", "a b", "!a", "!tmp a", "dir00\\ file", "path:dir", "*.txt", "a?c", "xmwj",
             "size:1..50 dm:today", "file: folder:", "regex:^file", "!a|b",
         ];
+        let paths = DirPaths::build(&ix);
         for text in texts {
             for pinyin in [false, true] {
                 let q = Query::parse(text, pinyin).unwrap();
-                let mut pc1 = PathCache::default();
-                let mut pc2 = PathCache::default();
+                let mut pc1 = PathCache::new(&paths);
+                let mut pc2 = PathCache::new(&paths);
                 for id in 0..ix.len() as u32 {
                     for skip in std::iter::once(usize::MAX).chain((0..q.terms.len()).map(|k| k as usize)) {
                         assert_eq!(
@@ -1067,6 +1164,69 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn dir_paths_full_matches_legacy_string_builder_for_every_entry() {
+        fn legacy_dir_path(ix: &Index, d: u32, dirs: &mut std::collections::HashMap<u32, Vec<u8>>) -> Vec<u8> {
+            if !dirs.contains_key(&d) {
+                let mut chain = Vec::new();
+                let mut x = d;
+                while x != NONE && !dirs.contains_key(&x) && chain.len() < 4096 {
+                    chain.push(x);
+                    x = ix.parent[x as usize];
+                }
+                let mut base: Vec<u8> = if x == NONE { Vec::new() } else { dirs.get(&x).cloned().unwrap_or_default() };
+                for &c in chain.iter().rev() {
+                    if !base.is_empty() {
+                        base.push(b'\\');
+                    }
+                    base.extend_from_slice(ix.folded_name(c));
+                    dirs.insert(c, base.clone());
+                }
+            }
+            dirs.get(&d).cloned().unwrap_or_default()
+        }
+        fn legacy_full(ix: &Index, id: u32, dirs: &mut std::collections::HashMap<u32, Vec<u8>>) -> Vec<u8> {
+            let p = ix.parent[id as usize];
+            if p == NONE {
+                let mut v = ix.folded_name(id).to_vec();
+                v.push(b'\\');
+                v
+            } else {
+                let mut v = legacy_dir_path(ix, p, dirs);
+                v.push(b'\\');
+                v.extend_from_slice(ix.folded_name(id));
+                v
+            }
+        }
+
+        let mut ix = Index::new();
+        let r1 = ix.push("C:", b"c:", None, NONE, F_DIR, 0, 0);
+        let r2 = ix.push("D:\\Work", b"d:\\work", None, NONE, F_DIR, 0, 0);
+        let empty_root = ix.push("", b"", None, NONE, F_DIR, 0, 0);
+        let d1 = ix.push("My Docs", b"my docs", None, r1, F_DIR, 0, 0);
+        let d2 = ix.push("中文 目录!", "中文 目录!".as_bytes(), None, d1, F_DIR, 0, 0);
+        let not_dir_parent = ix.push("plain.txt", b"plain.txt", None, d1, 0, 5, 5);
+        ix.push("a.txt", b"a.txt", None, d1, 0, 1, 1);
+        ix.push("子 项.rs", "子 项.rs".as_bytes(), None, d2, 0, 2, 2);
+        ix.push("under-non-dir.bin", b"under-non-dir.bin", None, not_dir_parent, 0, 3, 3);
+        ix.push("in-r2.log", b"in-r2.log", None, r2, 0, 4, 4);
+        let e1 = ix.push("e1", b"e1", None, empty_root, F_DIR, 0, 0);
+        ix.push("e2", b"e2", None, e1, 0, 6, 6);
+        ix.mark_deleted(d1);
+
+        let paths = DirPaths::build(&ix);
+        let mut pc = PathCache::new(&paths);
+        let mut dirs = std::collections::HashMap::new();
+        for id in 0..ix.len() as u32 {
+            assert_eq!(pc.full(&ix, id).to_vec(), legacy_full(&ix, id, &mut dirs), "full 字节不等 id={id}");
+        }
+        let empty_paths = DirPaths::default();
+        let mut pc_empty = PathCache::new(&empty_paths);
+        for id in 0..ix.len() as u32 {
+            assert_eq!(pc_empty.full(&ix, id).to_vec(), legacy_full(&ix, id, &mut dirs), "兜底 full 字节不等 id={id}");
         }
     }
 
