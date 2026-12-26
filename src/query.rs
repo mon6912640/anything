@@ -701,6 +701,9 @@ fn merge_sorted(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
     if b.is_empty() {
         return a;
     }
+    if a.is_empty() {
+        return b;
+    }
     let mut out = Vec::with_capacity(a.len() + b.len());
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
@@ -725,6 +728,74 @@ fn merge_sorted(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
     out
 }
 
+/// 通配符里最长的连续非 * / ? 片段：任何能匹配该通配符的串都必须包含这段连续字节。
+fn longest_literal(pat: &[u8]) -> &[u8] {
+    let mut best: &[u8] = &[];
+    let mut start: Option<usize> = None;
+    for i in 0..=pat.len() {
+        let is_lit = i < pat.len() && pat[i] != b'*' && pat[i] != b'?';
+        if is_lit {
+            if start.is_none() {
+                start = Some(i);
+            }
+        } else if let Some(s) = start.take() {
+            if i - s > best.len() {
+                best = &pat[s..i];
+            }
+        }
+    }
+    best
+}
+
+enum DriverPlan<'a> {
+    /// 单子串精确候选集，可用 skip=k 跳过驱动词本身的重复验证
+    SubExact(&'a Finder<'static>),
+    /// 通配符必需片段或多个子串 OR 的候选并集，候选需完整验证所有查询条件
+    Filtered(Vec<Vec<u8>>),
+}
+
+/// 选驱动词（非取反、非路径条件）：分值越高越有选择性；同分优先单子串精确驱动，同类型取后面的项与原 max_by_key 一致。
+fn pick_driver(q: &Query) -> Option<(usize, DriverPlan<'_>)> {
+    let mut best: Option<(usize, u8, usize, DriverPlan<'_>)> = None;
+    for (k, t) in q.terms.iter().enumerate() {
+        if t.neg || t.path {
+            continue;
+        }
+        let cand = if t.alts.len() == 1 {
+            match &t.alts[0] {
+                Pat::Sub(f) => Some((f.needle().len(), 2u8, DriverPlan::SubExact(f))),
+                Pat::Glob(p) => {
+                    let frag = longest_literal(p);
+                    (frag.len() >= 2).then(|| (frag.len(), 1u8, DriverPlan::Filtered(vec![frag.to_vec()])))
+                }
+                Pat::Re(_) => None,
+            }
+        } else if t.alts.iter().all(|p| matches!(p, Pat::Sub(_))) {
+            let mut needles = Vec::with_capacity(t.alts.len());
+            let mut min_len = usize::MAX;
+            for p in &t.alts {
+                if let Pat::Sub(f) = p {
+                    min_len = min_len.min(f.needle().len());
+                    needles.push(f.needle().to_vec());
+                }
+            }
+            (min_len > 0).then(|| (min_len, 0u8, DriverPlan::Filtered(needles)))
+        } else {
+            None
+        };
+        if let Some((score, prio, plan)) = cand {
+            let better = match &best {
+                None => true,
+                Some((bs, bp, _, _)) => (score, prio) >= (*bs, *bp),
+            };
+            if better {
+                best = Some((score, prio, k, plan));
+            }
+        }
+    }
+    best.map(|(_, _, k, plan)| (k, plan))
+}
+
 /// 执行搜索，返回匹配条目（索引顺序）。被取消时返回 None。
 pub fn search(ix: &Index, q: &Query, cancel: &(dyn Fn() -> bool + Sync)) -> Option<Vec<u32>> {
     let n = ix.len();
@@ -733,18 +804,7 @@ pub fn search(ix: &Index, q: &Query, cancel: &(dyn Fn() -> bool + Sync)) -> Opti
         return if cancel() { None } else { Some(v) };
     }
 
-    // 选一个“驱动词”：普通子串、非取反、只匹配文件名，越长越有选择性
-    let driver = q
-        .terms
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| !t.neg && !t.path && t.alts.len() == 1 && matches!(t.alts[0], Pat::Sub(_)))
-        .max_by_key(|(_, t)| match &t.alts[0] {
-            Pat::Sub(f) => f.needle().len(),
-            _ => 0,
-        })
-        .map(|(k, _)| k);
-
+    let driver = pick_driver(q);
     let has_path = q.terms.iter().any(|t| t.path);
     let paths = if has_path { DirPaths::build(ix) } else { DirPaths::default() };
     if cancel() {
@@ -752,42 +812,77 @@ pub fn search(ix: &Index, q: &Query, cancel: &(dyn Fn() -> bool + Sync)) -> Opti
     }
 
     const FCH: usize = 1 << 14;
-    let filtered: Vec<u32> = if let Some(k) = driver {
-        let t = &q.terms[k];
-        let Pat::Sub(finder) = &t.alts[0] else { unreachable!() };
-        let mut cands = find_segments(&ix.folded, &ix.off, finder, cancel)?;
-        if t.py && !ix.py_owner.is_empty() {
-            let segs = find_segments(&ix.py_buf, &ix.py_off, finder, cancel)?;
-            let owners: Vec<u32> = segs.into_iter().map(|s| ix.py_owner[s as usize]).collect();
-            cands = merge_sorted(cands, owners);
+    let filtered: Vec<u32> = match driver {
+        Some((k, DriverPlan::SubExact(finder))) => {
+            let t = &q.terms[k];
+            let mut cands = find_segments(&ix.folded, &ix.off, finder, cancel)?;
+            if t.py && !ix.py_owner.is_empty() {
+                let segs = find_segments(&ix.py_buf, &ix.py_off, finder, cancel)?;
+                let owners: Vec<u32> = segs.into_iter().map(|s| ix.py_owner[s as usize]).collect();
+                cands = merge_sorted(cands, owners);
+            }
+            cands
+                .par_chunks(FCH)
+                .map(|chunk| {
+                    let mut pc = PathCache::new(&paths);
+                    if cancel() {
+                        return Vec::new();
+                    }
+                    chunk.iter().copied().filter(|&id| test_cand(ix, q, id, k, &mut pc)).collect::<Vec<u32>>()
+                })
+                .flatten_iter()
+                .collect()
         }
-        cands
-            .par_chunks(FCH)
-            .map(|chunk| {
-                let mut pc = PathCache::new(&paths);
-                if cancel() {
-                    return Vec::new();
+        Some((k, DriverPlan::Filtered(needles))) => {
+            let t = &q.terms[k];
+            let finders: Vec<Finder<'static>> = needles.iter().map(|nd| Finder::new(nd).into_owned()).collect();
+            let mut cands = Vec::new();
+            for f in &finders {
+                let part = find_segments(&ix.folded, &ix.off, f, cancel)?;
+                cands = merge_sorted(cands, part);
+            }
+            if t.py && !ix.py_owner.is_empty() {
+                let mut py_cands = Vec::new();
+                for f in &finders {
+                    let segs = find_segments(&ix.py_buf, &ix.py_off, f, cancel)?;
+                    let owners: Vec<u32> = segs.into_iter().map(|s| ix.py_owner[s as usize]).collect();
+                    py_cands = merge_sorted(py_cands, owners);
                 }
-                chunk.iter().copied().filter(|&id| test_cand(ix, q, id, k, &mut pc)).collect::<Vec<u32>>()
-            })
-            .flatten_iter()
-            .collect()
-    } else {
-        // 没有可用的驱动词：全表过滤。路径条件直接查上面建好的共享 DirPaths 表
-        let ch = if q.terms.iter().any(|t| t.path) { (n / rayon::current_num_threads().max(1)).max(FCH) } else { FCH * 4 };
-        (0..n.div_ceil(ch.max(1)))
-            .into_par_iter()
-            .map(|c| {
-                let mut pc = PathCache::new(&paths);
-                if cancel() {
-                    return Vec::new();
-                }
-                let a = c * ch;
-                let b = (a + ch).min(n);
-                (a as u32..b as u32).filter(|&id| test(ix, q, id, usize::MAX, &mut pc)).collect::<Vec<u32>>()
-            })
-            .flatten_iter()
-            .collect()
+                cands = merge_sorted(cands, py_cands);
+            }
+            if cancel() {
+                return None;
+            }
+            // 片段命中只保证候选可能匹配（不能 skip 掉驱动词本身），统一完整过滤
+            cands
+                .par_chunks(FCH)
+                .map(|chunk| {
+                    let mut pc = PathCache::new(&paths);
+                    if cancel() {
+                        return Vec::new();
+                    }
+                    chunk.iter().copied().filter(|&id| test_cand(ix, q, id, usize::MAX, &mut pc)).collect::<Vec<u32>>()
+                })
+                .flatten_iter()
+                .collect()
+        }
+        None => {
+            // 没有可用的驱动词：全表过滤。路径条件直接查上面建好的共享 DirPaths 表
+            let ch = if has_path { (n / rayon::current_num_threads().max(1)).max(FCH) } else { FCH * 4 };
+            (0..n.div_ceil(ch.max(1)))
+                .into_par_iter()
+                .map(|c| {
+                    let mut pc = PathCache::new(&paths);
+                    if cancel() {
+                        return Vec::new();
+                    }
+                    let a = c * ch;
+                    let b = (a + ch).min(n);
+                    (a as u32..b as u32).filter(|&id| test(ix, q, id, usize::MAX, &mut pc)).collect::<Vec<u32>>()
+                })
+                .flatten_iter()
+                .collect()
+        }
     };
     if cancel() { None } else { Some(filtered) }
 }
@@ -1163,6 +1258,98 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn glob_and_or_drivers_match_scalar_reference() {
+        assert_eq!(longest_literal(b"*.rs"), b".rs");
+        assert_eq!(longest_literal(b"*report*"), b"report");
+        assert_eq!(longest_literal(b"report*2024"), b"report");
+        assert_eq!(longest_literal(b"a*b?cdef"), b"cdef");
+        assert_eq!(longest_literal(b"*?*"), b"");
+
+        // 固定种子丰富语料：中文名、拼音、近似后缀、目录与墓碑
+        let mut ix = Index::new();
+        let r = ix.push("R:", b"r:", None, NONE, F_DIR, 0, 1);
+        let d1 = ix.push("Work Dir", b"work dir", None, r, F_DIR, 0, 1);
+        let d2 = ix.push("中文目录", "中文目录".as_bytes(), Some(b"zwm l".as_slice()), r, F_DIR, 0, 1);
+        let pools = [
+            ("report_2024.txt", b"report_2024.txt" as &[u8], None),
+            ("report_final_2024", b"report_final_2024", None),
+            ("xreport_2024", b"xreport_2024", None),
+            ("report_2024.txt.bak", b"report_2024.txt.bak", None),
+            ("abc", b"abc", None),
+            ("a1c", b"a1c", None),
+            ("a中c", "a中c".as_bytes(), Some("azc".as_bytes())),
+            ("项目文件A.txt", "项目文件A.txt".as_bytes(), Some(b"xmwja.txt")),
+            ("项目文档.rs", "项目文档.rs".as_bytes(), Some(b"xmw d.rs")),
+            ("README.md", b"readme.md", None),
+            ("Cargo.toml", b"cargo.toml", None),
+            ("a*b", b"a*b", None),
+        ];
+        let mut seed = 42u64;
+        let mut rnd = |n: usize| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1); ((seed >> 33) as usize) % n };
+        for i in 0..600 {
+            let (nm, fb, py) = pools[rnd(pools.len())];
+            let p = if rnd(2) == 0 { d1 } else { d2 };
+            let name = format!("{}_{}", nm, i);
+            let f = fold(&name);
+            let py_s = py.map(|b| b.to_vec());
+            ix.push_nomap(&name, &f, py_s.as_deref(), p, if i % 7 == 0 { F_DIR } else { 0 }, (i * 37) as u64, 1000 + (i % 9) as u64);
+        }
+        // 精确的 3 字符整串样本（测 a?c 整串语义）和非整串干扰样本
+        ix.push_nomap("abc", b"abc", None, r, 0, 1, 1);
+        ix.push_nomap("a中c", "a中c".as_bytes(), Some(b"azc"), r, 0, 1, 1);
+        ix.push_nomap("a中cc", "a中cc".as_bytes(), Some(b"azcc"), r, 0, 1, 1);
+        let del_id = ix.push_nomap("deleted_report_2024.rs", b"deleted_report_2024.rs", None, r, 0, 1, 1);
+        ix.mark_deleted(del_id);
+
+        let scalar_ref = |q: &Query| -> Vec<u32> {
+            let paths = DirPaths::build(&ix);
+            let mut pc = PathCache::new(&paths);
+            (0..ix.len() as u32).filter(|&id| test(&ix, q, id, usize::MAX, &mut pc)).collect()
+        };
+
+        let curated = [
+            "*.rs", "*.txt", "*.psd", "*report*", "report*2024", "report*.txt", "a?c", "a?*c", "*中?", "*中文*",
+            "?", "*", "**", "a*b?c", "readme|report", "*.rs|*.txt", "report|*.psd", "a|*.rs", "!*.rs", "!readme|report",
+            "readme|report config", "*.rs config", "*_2024.txt", "report*2024 file:", "folder: *.rs", "xmwj|abc",
+            "work\\ *.rs", "under:R:\\Work *.rs", "path:work *.rs", "!x *.rs", "dm:>2020-01-01 *.txt", "size:>10 *.rs",
+        ];
+        for text in curated {
+            for py in [false, true] {
+                let q = Query::parse(text, py).unwrap();
+                let got = search(&ix, &q, &|| false).unwrap();
+                let want = scalar_ref(&q);
+                assert_eq!(got, want, "curated 驱动不匹配 text={text:?} py={py}");
+                assert!(got.windows(2).all(|w| w[0] < w[1]), "结果必须严格递增无重复");
+                assert_eq!(search(&ix, &q, &|| true), None, "取消应立即返回 None");
+            }
+        }
+
+        // 随机通配符/或组合模糊测试
+        let pieces = ["a", "b", "c", "report", "2024", "rs", "中", "文", "xmw", ".txt", "*", "?", "|", "!", "readme"];
+        let mut rng_s = 987_654u64;
+        let mut rn = |n: usize| { rng_s = rng_s.wrapping_mul(6364136223846793005).wrapping_add(1); ((rng_s >> 33) as usize) % n };
+        for _ in 0..800 {
+            let mut text = String::new();
+            if rn(4) == 0 { text.push_str("!"); }
+            let terms = 1 + rn(3);
+            for t in 0..terms {
+                if t > 0 { text.push(' '); }
+                let parts = 1 + rn(4);
+                for p in 0..parts {
+                    if p > 0 && rn(3) == 0 { text.push_str(&["*", "?"][rn(2)]); }
+                    text.push_str(pieces[rn(pieces.len())]);
+                }
+            }
+            for py in [false, true] {
+                let Ok(q) = Query::parse(&text, py) else { continue };
+                let got = search(&ix, &q, &|| false).unwrap();
+                let want = scalar_ref(&q);
+                assert_eq!(got, want, "随机驱动不匹配 text={text:?} py={py}");
             }
         }
     }
