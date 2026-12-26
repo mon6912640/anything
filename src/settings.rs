@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use anything::config::{Config, Rescan};
 use anything::util::wide;
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject, HBRUSH, HFONT, UpdateWindow};
+use windows_sys::Win32::Graphics::Gdi::{
+    COLOR_WINDOW, DEFAULT_GUI_FONT, GetMonitorInfoW, GetStockObject, HBRUSH, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MonitorFromWindow, UpdateWindow,
+};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
@@ -279,6 +282,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+/// 居中在属主窗口上（属主最小化时居中在当前显示器），并限制在显示器工作区内。
+unsafe fn center_on_owner(hwnd: HWND, owner: HWND) {
+    unsafe {
+        let mut wr: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut wr) == 0 {
+            return;
+        }
+        let (w, h) = (wr.right - wr.left, wr.bottom - wr.top);
+        let mut ar: RECT = std::mem::zeroed();
+        let has_owner = !owner.is_null() && IsIconic(owner) == 0 && GetWindowRect(owner, &mut ar) != 0;
+
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let anchor = if has_owner { owner } else { hwnd };
+        let work = if GetMonitorInfoW(MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
+            mi.rcWork
+        } else {
+            ar
+        };
+        if !has_owner {
+            ar = work;
+        }
+        let x = (ar.left + (ar.right - ar.left - w) / 2).clamp(work.left, (work.right - w).max(work.left));
+        let y = (ar.top + (ar.bottom - ar.top - h) / 2).clamp(work.top, (work.bottom - h).max(work.top));
+        SetWindowPos(hwnd, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
 /// 打开唯一的设置窗口。保存回调返回错误时窗口保留并显示原因。
 pub fn show(
     owner: HWND,
@@ -333,8 +364,8 @@ pub fn show(
             class.as_ptr(),
             wide("anything 设置").as_ptr(),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            0,
+            0,
             scale(dpi, 620),
             scale(dpi, 640),
             owner,
@@ -347,6 +378,7 @@ pub fn show(
             MessageBoxW(owner, wide("无法创建设置窗口").as_ptr(), wide("anything").as_ptr(), MB_OK | MB_ICONERROR);
             return;
         }
+        center_on_owner(hwnd, owner);
         EnableWindow(owner, 0);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);

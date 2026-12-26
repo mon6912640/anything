@@ -195,6 +195,86 @@ fn empty_queries_never_start_a_search() {
 }
 
 #[test]
+fn rename_name_and_selection_rules() {
+    for ok in ["a.txt", "中文 名.rs", ".gitignore", "COM0.log", "LPT10", "CONSOLE.txt", "a b"] {
+        assert_eq!(rename_name_err(ok), None, "应允许：{ok:?}");
+    }
+    for bad in [
+        "", ".", "..", "a/b.txt", r"a\b", "a:b", "a?b", "a\"b", "a|b", "a<b",
+        "trail.", "trail ", "CON", "con.txt", "PRN", "AUX", "NUL.txt", "COM1", "lpt9.log", "a\nb",
+    ] {
+        assert!(rename_name_err(bad).is_some(), "应拒绝：{bad:?}");
+    }
+    assert_eq!(rename_sel_end("report.final.txt", false), "report.final".encode_utf16().count());
+    assert_eq!(rename_sel_end("中文.资料.txt", false), "中文.资料".encode_utf16().count());
+    assert_eq!(rename_sel_end(".gitignore", false), ".gitignore".encode_utf16().count());
+    assert_eq!(rename_sel_end("a.b", true), 3);
+    assert_eq!(rename_new_path(r"C:\foo.txt", "bar.txt").as_deref(), Some(r"C:\bar.txt"));
+    assert_eq!(rename_new_path(r"D:\dir\中文.txt", "新 名.txt").as_deref(), Some(r"D:\dir\新 名.txt"));
+    assert_eq!(rename_new_path(r"\\server\share\f.txt", "g.txt").as_deref(), Some(r"\\server\share\g.txt"));
+    assert_eq!(rename_new_path("C:\\", "x"), None);
+}
+
+#[test]
+fn index_has_path_finds_live_entries_across_roots() {
+    use anything::index::NONE;
+    let roots = vec!["C:".to_string(), r"D:\work".to_string()];
+    let mut ix = Index::new();
+    let c_root = ix.push("C:", b"c:", None, NONE, F_DIR, 0, 0);
+    let dir = ix.push("dir", b"dir", None, c_root, F_DIR, 0, 0);
+    ix.push("中文.txt", &fold("中文.txt"), None, dir, 0, 1, 1);
+    let d_root = ix.push(r"D:\work", &fold(r"D:\work"), None, NONE, F_DIR, 0, 0);
+    ix.push("a.rs", b"a.rs", None, d_root, 0, 1, 1);
+
+    assert!(index_has_path(&ix, &roots, r"C:\dir\中文.txt"));
+    assert!(index_has_path(&ix, &roots, r"c:\DIR"));
+    assert!(index_has_path(&ix, &roots, r"D:\work\a.rs"));
+    assert!(index_has_path(&ix, &roots, r"C:"));
+    assert!(!index_has_path(&ix, &roots, r"C:\dir2\中文.txt"));
+    assert!(!index_has_path(&ix, &roots, r"D:\work\missing.rs"));
+
+    ix.mark_deleted(dir);
+    assert!(!index_has_path(&ix, &roots, r"C:\dir"), "已删除条目不视为存在");
+    ix.push("dir", b"dir", None, c_root, F_DIR, 0, 0);
+    assert!(index_has_path(&ix, &roots, r"C:\dir"), "同名新条目应找到");
+}
+
+#[test]
+fn native_virtual_list_label_edit_lifecycle() {
+    let parent = TestWindow::new();
+    let list = parent.control(WC_LISTVIEWW, LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS);
+    unsafe {
+        let column = LVCOLUMNW {
+            mask: LVCF_WIDTH | LVCF_TEXT,
+            cx: 250,
+            pszText: windows_sys::core::w!("名称") as *mut u16,
+            ..std::mem::zeroed()
+        };
+        send(list, LVM_INSERTCOLUMNW, 0, &column as *const _ as isize);
+        send(list, LVM_SETITEMCOUNT, 3, 0);
+        let focus_it = LVITEMW { state: LVIS_FOCUSED | LVIS_SELECTED, stateMask: LVIS_FOCUSED | LVIS_SELECTED, ..std::mem::zeroed() };
+        send(list, LVM_SETITEMSTATE, 0, &focus_it as *const _ as isize);
+        SetFocus(list);
+        let base_style = GetWindowLongW(list, GWL_STYLE);
+        assert_eq!(base_style & LVS_EDITLABELS as i32, 0, "平时不启用 LVS_EDITLABELS");
+
+        SetWindowLongW(list, GWL_STYLE, base_style | LVS_EDITLABELS as i32);
+        let edit = send(list, LVM_EDITLABELW, 0, 0) as HWND;
+        assert!(!edit.is_null());
+        assert_eq!(send(list, LVM_GETEDITCONTROL, 0, 0), edit as isize);
+
+        let mut buf = vec![0u16; 64];
+        let n = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
+        assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), "test.txt");
+
+        send(edit, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        assert_eq!(send(list, LVM_GETEDITCONTROL, 0, 0), 0, "Esc 后应关闭内联编辑框");
+        SetWindowLongW(list, GWL_STYLE, GetWindowLongW(list, GWL_STYLE) & !(LVS_EDITLABELS as i32));
+        assert_eq!(GetWindowLongW(list, GWL_STYLE) & LVS_EDITLABELS as i32, 0);
+    }
+}
+
+#[test]
 fn selection_restore_is_computed_from_result_ids() {
     let old = Selection {
         clear_rows: vec![1, 2, 3],
@@ -320,6 +400,41 @@ fn native_edit_directory_query_then_type_and_search() {
 }
 
 #[test]
+fn main_window_initial_center_matches_work_area() {
+    let parent = TestWindow::new();
+    unsafe {
+        SetWindowPos(parent.0, null_mut(), 0, 0, 1100, 700, SWP_NOZORDER);
+        center_on_work_area(parent.0);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        assert_ne!(GetMonitorInfoW(MonitorFromWindow(parent.0, MONITOR_DEFAULTTOPRIMARY), &mut mi), 0);
+        let mut wr: RECT = std::mem::zeroed();
+        assert_ne!(GetWindowRect(parent.0, &mut wr), 0);
+        let wa = mi.rcWork;
+        let wcx = (wr.left + wr.right) / 2;
+        let wcy = (wr.top + wr.bottom) / 2;
+        let pcx = (wa.left + wa.right) / 2;
+        let pcy = (wa.top + wa.bottom) / 2;
+        assert!((pcx - wcx).abs() <= 2 && (pcy - wcy).abs() <= 2,
+            "主窗口初始位置应居中于工作区: work=({pcx},{pcy}), win=({wcx},{wcy})");
+    }
+}
+
+#[test]
+fn saved_window_rect_visibility_check() {
+    unsafe {
+        let mon = MonitorFromWindow(null_mut(), MONITOR_DEFAULTTOPRIMARY);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        assert_ne!(GetMonitorInfoW(mon, &mut mi), 0);
+        let wa = mi.rcWork;
+        assert!(win_rect_visible(wa.left + 50, wa.top + 50, 800, 600));
+        assert!(!win_rect_visible(500_000, 500_000, 800, 600), "屏幕外坐标不应恢复");
+        assert!(!win_rect_visible(wa.left, wa.top, 80, 40), "过小的窗口尺寸视为无效");
+    }
+}
+
+#[test]
 fn native_settings_save_cancel_and_defaults() {
     use std::sync::{Arc, Mutex};
 
@@ -346,8 +461,21 @@ fn native_settings_save_cancel_and_defaults() {
         window
     };
 
+    unsafe {
+        SetWindowPos(parent.0, null_mut(), 120, 100, 900, 700, SWP_NOZORDER);
+    }
     let window = open(custom.clone(), &saved);
     unsafe {
+        let mut pr: RECT = std::mem::zeroed();
+        let mut wr: RECT = std::mem::zeroed();
+        GetWindowRect(parent.0, &mut pr);
+        GetWindowRect(window, &mut wr);
+        let pcx = pr.left + (pr.right - pr.left) / 2;
+        let pcy = pr.top + (pr.bottom - pr.top) / 2;
+        let wcx = wr.left + (wr.right - wr.left) / 2;
+        let wcy = wr.top + (wr.bottom - wr.top) / 2;
+        assert!((pcx - wcx).abs() <= 2 && (pcy - wcy).abs() <= 2,
+            "设置窗口应居中于主窗口: owner center=({pcx},{pcy}), settings center=({wcx},{wcy})");
         assert_eq!(get_text(GetDlgItem(window, settings::ROOTS as i32)), "D:\\Work\r\nE:\\Archive");
         assert_eq!(get_text(GetDlgItem(window, settings::EXCLUDES as i32)), "Node_Modules\r\nD:\\Temp");
         SetWindowTextW(GetDlgItem(window, settings::THREADS as i32), wide("9").as_ptr());
@@ -545,6 +673,83 @@ fn executable_path_cold_start_and_existing_instance() {
         assert!(running.0.try_wait().unwrap().is_none());
         println!("clear-after-search: empty results without a background match-all passed");
 
+        // F2 原地改名：默认选中不含扩展名的主文件名；确认后由实时监视更新列表；Esc 取消不落盘。
+        // 注意跨进程不能发带指针的 LVM_SETITEMSTATE，这里用真实鼠标点击选中第一行。
+        fn click_row0(list: HWND) {
+            unsafe {
+                let hdr = send(list, LVM_GETHEADER, 0, 0) as HWND;
+                let mut hr: RECT = std::mem::zeroed();
+                let mut lr: RECT = std::mem::zeroed();
+                assert!(GetWindowRect(hdr, &mut hr) != 0);
+                assert!(GetWindowRect(list, &mut lr) != 0);
+                let mut pt = POINT { x: lr.left + 30, y: hr.bottom + 10 };
+                assert!(ScreenToClient(list, &mut pt) != 0);
+                let lp = (((pt.y as u32) & 0xffff) << 16 | ((pt.x as u32) & 0xffff)) as isize;
+                PostMessageW(list, WM_LBUTTONDOWN, 1, lp);
+                PostMessageW(list, WM_LBUTTONUP, 0, lp);
+            }
+        }
+        fn row0_selected(list: HWND) -> bool {
+            unsafe {
+                send(list, LVM_GETSELECTEDCOUNT, 0, 0) >= 1
+                    && send(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize) == 0
+            }
+        }
+
+        let ae_cli = std::path::Path::new(&executable).parent().unwrap().join("ae.exe");
+        replace_text(edit, "third");
+        wait_until(|| running.0.try_wait().unwrap().is_none() && send(list, LVM_GETITEMCOUNT, 0, 0) == 1);
+        click_row0(list);
+        wait_until(|| row0_selected(list));
+        PostMessageW(list, WM_KEYDOWN, VK_F2 as usize, 0);
+        let mut label_edit = null_mut();
+        wait_until(|| {
+            label_edit = FindWindowExW(list, null_mut(), windows_sys::core::w!("Edit"), null());
+            !label_edit.is_null()
+        });
+        assert_eq!(remote_text(label_edit), "third.txt");
+        let mut sel_start = 0u32;
+        let mut sel_end = 0u32;
+        send(label_edit, EM_GETSEL, &mut sel_start as *mut _ as usize, &mut sel_end as *mut _ as isize);
+        assert_eq!((sel_start, sel_end), (0, 5), "F2 默认只选中主文件名 third");
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(send(list, LVM_GETEDITCONTROL, 0, 0), label_edit as isize, "改名期间自动刷新不得关闭输入框");
+        let t_ren = Instant::now();
+        replace_text(label_edit, "renamed-新.txt");
+        PostMessageW(label_edit, WM_KEYDOWN, VK_RETURN as usize, 0);
+        wait_until(|| {
+            running.0.try_wait().unwrap().is_none()
+                && send(list, LVM_GETEDITCONTROL, 0, 0) == 0
+                && second.join("renamed-新.txt").exists()
+                && !second.join("third.txt").exists()
+        });
+        // 改名后由 WM_APP_RENAMED 立即刷新（跳过 1.5s 节流），且成功时不得弹出“重命名失败”对话框。
+        wait_until(|| send(list, LVM_GETITEMCOUNT, 0, 0) == 0);
+        assert!(t_ren.elapsed() < Duration::from_millis(1200), "改名后列表刷新过慢: {:?}", t_ren.elapsed());
+        assert!(FindWindowW(wide("#32770").as_ptr(), wide("重命名").as_ptr()).is_null(), "成功改名不应弹出失败对话框");
+        let found = Command::new(&ae_cli).args(["-count", "renamed-"]).env("ANYTHING_DATA_DIR", &data).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&found.stdout).trim(), "1", "ae 应搜到改名后的文件");
+        println!("F2 rename: inline edit, stem selection, live index update passed");
+
+        replace_text(edit, "unrelated");
+        wait_until(|| send(list, LVM_GETITEMCOUNT, 0, 0) == 2);
+        click_row0(list);
+        wait_until(|| row0_selected(list));
+        PostMessageW(list, WM_KEYDOWN, VK_F2 as usize, 0);
+        wait_until(|| {
+            label_edit = FindWindowExW(list, null_mut(), windows_sys::core::w!("Edit"), null());
+            !label_edit.is_null()
+        });
+        replace_text(label_edit, "should-not-exist.txt");
+        PostMessageW(label_edit, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_until(|| send(list, LVM_GETEDITCONTROL, 0, 0) == 0);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!first.join("should-not-exist.txt").exists() && !second.join("should-not-exist.txt").exists());
+        assert!(first.join("unrelated.txt").exists() && second.join("unrelated.txt").exists());
+        replace_text(edit, "");
+        wait_until(|| send(list, LVM_GETITEMCOUNT, 0, 0) == 0);
+        println!("F2 rename Esc cancel: no file touched passed");
+
         // 真实主菜单打开设置，只改线程数：保存到隔离目录，且不得重建索引。
         let index_before = std::fs::read(data.join("index.bin")).unwrap();
         PostMessageW(window, WM_COMMAND, IDM_SETTINGS, 0);
@@ -569,6 +774,30 @@ fn executable_path_cold_start_and_existing_instance() {
         assert_eq!(std::fs::read(data.join("index.bin")).unwrap(), index_before, "普通选项保存不应重扫或改写索引");
         assert!(running.0.try_wait().unwrap().is_none());
         println!("settings-window: save applied without rescanning or rewriting the index");
+
+        // 首次启动主窗口居中；用户移动并调整大小后退出，下次启动恢复保存的位置与尺寸。
+        let (mut mx, mut my, mut mw, mut mh) = (0i32, 0i32, 0i32, 0i32);
+        {
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            assert_ne!(GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY), &mut mi), 0);
+            let wa = mi.rcWork;
+            let mut wr: RECT = std::mem::zeroed();
+            GetWindowRect(window, &mut wr);
+            let (w, h) = (wr.right - wr.left, wr.bottom - wr.top);
+            let exp_x = (wa.left + (wa.right - wa.left - w) / 2).clamp(wa.left, (wa.right - w).max(wa.left));
+            let exp_y = (wa.top + (wa.bottom - wa.top - h) / 2).clamp(wa.top, (wa.bottom - h).max(wa.top));
+            assert!((wr.left - exp_x).abs() <= 2 && (wr.top - exp_y).abs() <= 2,
+                "首次启动主窗口应居中: actual=({},{}), expected=({},{})", wr.left, wr.top, exp_x, exp_y);
+
+            let tx = wa.left + 80;
+            let ty = wa.top + 60;
+            SetWindowPos(window, null_mut(), tx, ty, 840, 560, SWP_NOZORDER);
+            PostMessageW(window, WM_EXITSIZEMOVE, 0, 0);
+            let mut mr: RECT = std::mem::zeroed();
+            GetWindowRect(window, &mut mr);
+            (mx, my, mw, mh) = (mr.left, mr.top, mr.right - mr.left, mr.bottom - mr.top);
+        }
 
         // 正常退出以保存索引，再以空搜索框启动。索引加载完成通知不能触发全量搜索。
         PostMessageW(window, WM_COMMAND, IDM_EXIT, 0);
@@ -601,6 +830,16 @@ fn executable_path_cold_start_and_existing_instance() {
         wait_until(|| send(list, LVM_GETITEMCOUNT, 0, 0) == 0);
         assert!(running.0.try_wait().unwrap().is_none());
         println!("restart-with-saved-index: no automatic empty search; search and clear still work");
+
+        wait_until(|| {
+            let mut wr: RECT = std::mem::zeroed();
+            GetWindowRect(window, &mut wr);
+            (wr.left - mx).abs() <= 6 && (wr.top - my).abs() <= 6
+                && ((wr.right - wr.left) - mw).abs() <= 6 && ((wr.bottom - wr.top) - mh).abs() <= 6
+        });
+        let ui_saved = std::fs::read_to_string(data.join("ui.ini")).unwrap();
+        assert!(ui_saved.contains("win_x=") && ui_saved.contains("win_w="), "ui.ini 应保存主窗口位置: {ui_saved}");
+        println!("window placement: first-run centered and user position restored on restart passed");
     }
 }
 

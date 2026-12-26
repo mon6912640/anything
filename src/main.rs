@@ -14,11 +14,11 @@ use anything::engine::{Engine, Hits, Notice};
 use anything::ipc;
 use anything::picture::{self, Kind, Picture};
 use anything::query::{SortCol, dir_query};
-use anything::util::{format_filetime, format_size_kb, group_digits, wide};
+use anything::util::{format_filetime, format_size_kb, group_digits, long_path, split_parent, wide};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, MoveFileExW};
 use windows_sys::Win32::System::DataExchange::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::*;
@@ -46,6 +46,8 @@ const WM_APP_PREVIEW: u32 = WM_APP + 5;
 const WM_APP_ICON: u32 = WM_APP + 6;
 const WM_APP_FILEICON: u32 = WM_APP + 7;
 const WM_APP_SHELLFAIL: u32 = WM_APP + 8;
+const WM_APP_RENAMEFAIL: u32 = WM_APP + 9;
+const WM_APP_RENAMED: u32 = WM_APP + 10;
 
 const PV_CLASS: &str = "AnythingPreview";
 
@@ -73,6 +75,7 @@ const IDC_COPYPATH: usize = 2003;
 const IDC_COPYNAME: usize = 2004;
 const IDC_COPYFILE: usize = 2005;
 const IDC_PROPS: usize = 2006;
+const IDC_RENAME: usize = 2007;
 
 const IDT_SHOW: usize = 3001;
 const IDT_RESCAN: usize = 3002;
@@ -113,6 +116,7 @@ const HELP_TEXT: &str = "搜索语法（与 Everything 接近）：
   Enter           打开        Ctrl+Enter   打开所在文件夹
   Ctrl+C          复制完整路径  Ctrl+Shift+C 复制文件（可在资源管理器粘贴）
   Esc             清空搜索 / 隐藏窗口
+  F2              重命名选中项（原地编辑，Enter 确认 / Esc 取消）
   F3              显示/隐藏右侧图片预览（可拖动分隔条调宽度，双击预览图打开）
   F5              立即重建索引
   结果可以直接拖到资源管理器或其他程序中";
@@ -293,12 +297,18 @@ struct App {
     file_icons: FileIcons,
     /// 后台打开失败的路径，交回界面线程提示
     shell_fails: Arc<Mutex<Vec<String>>>,
+    /// 列表内联改名进行中；期间暂停自动刷新，避免编辑框被刷掉
+    renaming: bool,
+    /// 后台改名失败的错误说明，交回界面线程提示
+    rename_fails: Arc<Mutex<Vec<String>>>,
     last_focus: HWND,
     count_text: String,
     state_text: String,
     taskbar_created: u32,
     quitting: bool,
     hinted: bool,
+    /// 主窗口上次正常（非最大化）位置与大小；None 表示首次运行、启动时居中
+    win_rect: Option<(i32, i32, i32, i32)>,
     pv: Preview,
 }
 
@@ -454,12 +464,15 @@ fn main() {
             done: Arc::new(Mutex::new(Vec::new())),
         },
         shell_fails: Arc::new(Mutex::new(Vec::new())),
+        renaming: false,
+        rename_fails: Arc::new(Mutex::new(Vec::new())),
         last_focus: null_mut(),
         count_text: String::new(),
         state_text: String::new(),
         taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
         quitting: false,
         hinted: false,
+        win_rect: None,
         pv: Preview {
             hwnd: null_mut(),
             on: true,
@@ -546,6 +559,14 @@ fn main() {
             message_box("创建窗口失败", TITLE, MB_ICONERROR);
             return;
         }
+        if let Some((x, y, w, h)) = app().win_rect.filter(|&(x, y, w, h)| win_rect_visible(x, y, w, h)) {
+            SetWindowPos(hwnd, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        } else {
+            center_on_work_area(hwnd);
+        }
+        if let Some(r) = current_normal_rect(hwnd) {
+            app().win_rect = Some(r);
+        }
         let h = hwnd as isize;
         engine.set_notify(Box::new(move |n| {
             PostMessageW(h as HWND, WM_APP_INDEX, n as usize, 0);
@@ -575,6 +596,26 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+/// 主窗口启动时居中到主显示器工作区；只在创建时调用一次，之后热键/托盘唤出不改变用户调整过的位置。
+unsafe fn center_on_work_area(hwnd: HWND) {
+    unsafe {
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mut mi) == 0 {
+            return;
+        }
+        let mut wr: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut wr) == 0 {
+            return;
+        }
+        let (w, h) = (wr.right - wr.left, wr.bottom - wr.top);
+        let wa = mi.rcWork;
+        let x = (wa.left + (wa.right - wa.left - w) / 2).clamp(wa.left, (wa.right - w).max(wa.left));
+        let y = (wa.top + (wa.bottom - wa.top - h) / 2).clamp(wa.top, (wa.bottom - h).max(wa.top));
+        SetWindowPos(hwnd, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 
@@ -628,7 +669,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             WM_SIZE => {
+                if wp != 1 {
+                    if let Some(r) = current_normal_rect(hwnd) {
+                        a.win_rect = Some(r);
+                    }
+                }
                 layout();
+                return 0;
+            }
+            WM_EXITSIZEMOVE => {
+                if let Some(r) = current_normal_rect(hwnd) {
+                    a.win_rect = Some(r);
+                    ui_save();
+                }
                 return 0;
             }
             WM_GETMINMAXINFO => {
@@ -707,7 +760,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_APP_INDEX => {
                 if wp == Notice::Replaced as usize {
-                    start_search(true);
+                    if a.renaming {
+                        a.refresh_wanted = true;
+                    } else {
+                        start_search(true);
+                    }
                 }
                 return 0;
             }
@@ -727,6 +784,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let failed = std::mem::take(&mut *a.shell_fails.lock().unwrap());
                 if !failed.is_empty() {
                     message_box(&format!("无法打开：\n{}", failed.join("\n")), TITLE, MB_ICONWARNING);
+                }
+                return 0;
+            }
+            WM_APP_RENAMEFAIL => {
+                let failed = std::mem::take(&mut *a.rename_fails.lock().unwrap());
+                if !failed.is_empty() {
+                    message_box(&format!("重命名失败：\n\n{}", failed.join("\n\n")), "重命名", MB_ICONWARNING);
+                }
+                return 0;
+            }
+            WM_APP_RENAMED => {
+                // 索引已应用这次改名，立即刷新（跳过实时刷新的 1.5 秒节流）。
+                if a.renaming {
+                    a.refresh_wanted = true;
+                } else {
+                    start_search(true);
                 }
                 return 0;
             }
@@ -807,6 +880,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if a.quitting {
                     DestroyWindow(hwnd);
                 } else {
+                    if let Some(r) = current_normal_rect(hwnd) {
+                        a.win_rect = Some(r);
+                        ui_save();
+                    }
                     ShowWindow(hwnd, SW_HIDE);
                     if !a.hinted {
                         a.hinted = true;
@@ -823,6 +900,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             WM_DESTROY => {
+                if let Some(r) = current_normal_rect(hwnd) {
+                    a.win_rect = Some(r);
+                }
+                ui_save();
                 remove_tray();
                 UnregisterHotKey(hwnd, HOTKEY_ID);
                 a.engine.shutdown();
@@ -1081,6 +1162,10 @@ fn on_result() {
     if p.seq != a.seq.load(SeqCst) {
         return;
     }
+    if a.renaming {
+        a.refresh_wanted = true;
+        return;
+    }
     unsafe {
         match p.res {
             Err(e) => {
@@ -1146,8 +1231,8 @@ fn on_ui_timer() {
     let c = e.changes.load(SeqCst);
     if c != a.last_changes {
         let visible = unsafe { IsWindowVisible(a.hwnd) != 0 && IsIconic(a.hwnd) == 0 };
-        // 选中了大量条目时先不自动刷新（恢复选中状态代价大，也避免打扰操作）
-        if visible && !many_selected() {
+        // 选中了大量条目或正在内联改名时先不自动刷新（避免打扰操作或刷掉改名输入框）
+        if visible && !many_selected() && !a.renaming {
             if a.last_refresh.elapsed().as_millis() >= 1500 {
                 start_search(true);
             }
@@ -1575,6 +1660,192 @@ fn activate(folder: bool) {
     if folder { open_folders(&paths) } else { open_paths(&paths) }
 }
 
+/// 原地改名默认选中的 UTF-16 长度：文件选中主文件名（不含最后一个扩展名），目录全选。
+fn rename_sel_end(name: &str, dir: bool) -> usize {
+    if !dir {
+        if let Some(i) = name.rfind('.') {
+            if i > 0 {
+                return name[..i].encode_utf16().count();
+            }
+        }
+    }
+    name.encode_utf16().count()
+}
+
+fn rename_name_err(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("文件名不能为空。");
+    }
+    if name == "." || name == ".." {
+        return Some("文件名不能是 . 或 ..。");
+    }
+    if name.ends_with(' ') || name.ends_with('.') {
+        return Some("文件名不能以空格或点号结尾。");
+    }
+    if name.chars().any(|c| c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')) {
+        return Some("文件名不能包含 \\ / : * ? \" < > | 字符。");
+    }
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit() && stem.as_bytes()[3] != b'0');
+    if device {
+        return Some("该名称是 Windows 保留的设备名，不能用作文件名。");
+    }
+    None
+}
+
+fn rename_new_path(old_full: &str, new_name: &str) -> Option<String> {
+    let (dir, old_name) = split_parent(old_full);
+    if dir.is_empty() || old_name.is_empty() {
+        return None;
+    }
+    Some(format!("{dir}\\{new_name}"))
+}
+
+/// 按根目录前缀在索引里定位完整路径；查找走哈希表，不扫描全表。
+fn index_has_path(ix: &anything::index::Index, roots: &[String], full: &str) -> bool {
+    use anything::index::NONE;
+    use anything::util::fold;
+    for root in roots {
+        let r = root.trim_end_matches('\\');
+        let (Some(prefix), Some(rest)) = (full.get(..r.len()), full.get(r.len()..)) else { continue };
+        if !prefix.eq_ignore_ascii_case(r) || (!rest.is_empty() && !rest.starts_with('\\')) {
+            continue;
+        }
+        let mut cur = match ix.lookup(NONE, &fold(root)).or_else(|| ix.lookup(NONE, &fold(r))) {
+            Some(id) => id,
+            None => continue,
+        };
+        let mut found = true;
+        for comp in rest.split('\\').filter(|c| !c.is_empty()) {
+            match ix.lookup(cur, &fold(comp)) {
+                Some(id) => cur = id,
+                None => {
+                    found = false;
+                    break;
+                }
+            }
+        }
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+fn start_rename() {
+    let a = app();
+    if a.renaming {
+        return;
+    }
+    unsafe {
+        let mut row = focused_index();
+        if row < 0 || row as usize >= a.results.len() {
+            row = send(a.list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize) as i32;
+        }
+        if row < 0 || row as usize >= a.results.len() {
+            return;
+        }
+        let (name, dir) = {
+            let ix = a.engine.index.read().unwrap();
+            let id = a.results[row as usize];
+            if a.res_gen != a.engine.generation.load(SeqCst) || id as usize >= ix.len() {
+                return;
+            }
+            (ix.name(id).to_string(), ix.is_dir(id))
+        };
+        if name.is_empty() {
+            return;
+        }
+        SetFocus(a.list);
+        let focus_it = LVITEMW { state: LVIS_FOCUSED, stateMask: LVIS_FOCUSED, ..std::mem::zeroed() };
+        send(a.list, LVM_SETITEMSTATE, row as usize, &focus_it as *const _ as isize);
+        // 平时不开 LVS_EDITLABELS，避免“慢双击名称”误触改名；只在内联编辑期间临时打开。
+        let style = GetWindowLongW(a.list, GWL_STYLE);
+        SetWindowLongW(a.list, GWL_STYLE, style | LVS_EDITLABELS as i32);
+        let edit = send(a.list, LVM_EDITLABELW, row as usize, 0) as HWND;
+        if edit.is_null() {
+            SetWindowLongW(a.list, GWL_STYLE, style);
+            return;
+        }
+        a.renaming = true;
+        send(edit, EM_SETSEL, 0, rename_sel_end(&name, dir) as isize);
+        SetFocus(edit);
+    }
+}
+
+fn finish_rename(info: &NMLVDISPINFOW) {
+    let a = app();
+    a.renaming = false;
+    unsafe {
+        let style = GetWindowLongW(a.list, GWL_STYLE);
+        SetWindowLongW(a.list, GWL_STYLE, style & !(LVS_EDITLABELS as i32));
+    }
+    if !info.item.pszText.is_null() {
+        let new_name = unsafe {
+            let p = info.item.pszText;
+            let mut len = 0usize;
+            while *p.add(len) != 0 {
+                len += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+        };
+        let row = info.item.iItem;
+        if row >= 0 && (row as usize) < a.results.len() {
+            let old_full = {
+                let ix = a.engine.index.read().unwrap();
+                let id = a.results[row as usize];
+                if a.res_gen != a.engine.generation.load(SeqCst) || id as usize >= ix.len() {
+                    None
+                } else {
+                    Some(ix.full_path(id))
+                }
+            };
+            if let Some(old_full) = old_full {
+                if let Some(new_full) = rename_new_path(&old_full, &new_name) {
+                    if split_parent(&old_full).1 != new_name {
+                        if let Some(err) = rename_name_err(&new_name) {
+                            message_box(err, "重命名", MB_ICONWARNING);
+                        } else {
+                            let fails = a.rename_fails.clone();
+                            let hwnd = a.hwnd as isize;
+                            let engine = a.engine.clone();
+                            let roots = engine.cfg().effective_roots();
+                            let old_w = long_path(&old_full);
+                            let new_w = long_path(&new_full);
+                            let label = format!("{old_full} → {new_full}");
+                            let _ = std::thread::Builder::new().name("anything-rename".into()).spawn(move || unsafe {
+                                if MoveFileExW(old_w.as_ptr(), new_w.as_ptr(), 0) != 0 {
+                                    // 监视事件和引擎攒批有几百毫秒延迟，后台等到索引真正应用这次改名再通知界面刷新。
+                                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
+                                    loop {
+                                        if index_has_path(&engine.index.read().unwrap(), &roots, &new_full) {
+                                            break;
+                                        }
+                                        if std::time::Instant::now() >= deadline {
+                                            break;
+                                        }
+                                        std::thread::sleep(std::time::Duration::from_millis(15));
+                                    }
+                                    PostMessageW(hwnd as HWND, WM_APP_RENAMED, 0, 0);
+                                } else {
+                                    let e = std::io::Error::from_raw_os_error(GetLastError() as i32);
+                                    fails.lock().unwrap().push(format!("{label}\n{e}"));
+                                    PostMessageW(hwnd as HWND, WM_APP_RENAMEFAIL, 0, 0);
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 列表内容由监视事件驱动刷新，这里不手动改行文本；编辑期间积压的实时刷新补一次。
+    if a.refresh_wanted {
+        start_search(true);
+    }
+}
+
 fn context_menu() {
     // 路径等选定命令后再取，并且按命令决定取多少：弹菜单前不必为大量选中项拼路径
     if selected_count() == 0 {
@@ -1592,6 +1863,7 @@ fn context_menu() {
         add(IDC_COPYNAME, "复制文件名(&N)");
         add(IDC_COPYFILE, "复制文件(&Y)\tCtrl+Shift+C");
         AppendMenuW(m, MF_SEPARATOR, 0, null());
+        add(IDC_RENAME, "重命名(&M)\tF2");
         add(IDC_PROPS, "属性(&R)");
         SetMenuDefaultItem(m, IDC_OPEN as u32, 0);
         let mut pt: POINT = std::mem::zeroed();
@@ -1602,6 +1874,10 @@ fn context_menu() {
         let max = match cmd {
             IDC_OPEN | IDC_FOLDER => MAX_OPEN,
             IDC_PROPS => 1,
+            IDC_RENAME => {
+                start_rename();
+                return;
+            }
             IDC_COPYPATH | IDC_COPYNAME | IDC_COPYFILE if transfer_allowed() => MAX_TRANSFER,
             _ => return,
         };
@@ -1680,6 +1956,10 @@ fn on_notify(h: &NMHDR, lp: LPARAM) -> LRESULT {
             NM_RCLICK => context_menu(),
             LVN_BEGINDRAG => begin_drag(),
             LVN_ITEMCHANGED | LVN_ODSTATECHANGED => pv_schedule(30),
+            LVN_BEGINLABELEDITW => {
+                a.renaming = true;
+            }
+            LVN_ENDLABELEDITW => finish_rename(&*(lp as *const NMLVDISPINFOW)),
             LVN_COLUMNCLICK => {
                 let nm = &*(lp as *const NMLISTVIEW);
                 let col = match nm.iSubItem {
@@ -1718,6 +1998,7 @@ fn on_notify(h: &NMHDR, lp: LPARAM) -> LRESULT {
                         SetFocus(a.edit);
                     }
                     VK_F1 => on_command(IDM_HELP),
+                    VK_F2 => start_rename(),
                     VK_F3 => on_command(IDM_PREVIEW),
                     VK_F5 => on_command(IDM_RESCAN),
                     _ => {}
@@ -1821,23 +2102,74 @@ fn ui_path() -> std::path::PathBuf {
 fn ui_load() {
     let a = app();
     let Ok(text) = std::fs::read_to_string(ui_path()) else { return };
+    let (mut wx, mut wy, mut ww, mut wh) = (None, None, None, None);
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
+        let val = v.trim();
         match k.trim() {
-            "preview" => a.pv.on = v.trim() != "0",
+            "preview" => a.pv.on = val != "0",
             "preview_width" => {
-                if let Ok(w) = v.trim().parse::<i32>() {
+                if let Ok(w) = val.parse::<i32>() {
                     a.pv.width = w.clamp(160, 4000);
                 }
             }
+            "win_x" => wx = val.parse().ok(),
+            "win_y" => wy = val.parse().ok(),
+            "win_w" => ww = val.parse().ok(),
+            "win_h" => wh = val.parse().ok(),
             _ => {}
         }
+    }
+    if let (Some(x), Some(y), Some(w), Some(h)) = (wx, wy, ww, wh) {
+        a.win_rect = Some((x, y, w, h));
     }
 }
 
 fn ui_save() {
     let a = app();
-    let _ = std::fs::write(ui_path(), format!("preview={}\npreview_width={}\n", a.pv.on as u8, a.pv.width));
+    let mut s = format!("preview={}\npreview_width={}\n", a.pv.on as u8, a.pv.width);
+    if let Some((x, y, w, h)) = a.win_rect {
+        s.push_str(&format!("win_x={x}\nwin_y={y}\nwin_w={w}\nwin_h={h}\n"));
+    }
+    let _ = std::fs::write(ui_path(), s);
+}
+
+fn current_normal_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    unsafe {
+        let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        if GetWindowPlacement(hwnd, &mut wp) == 0 {
+            return None;
+        }
+        let r = wp.rcNormalPosition;
+        if r.right <= r.left || r.bottom <= r.top {
+            return None;
+        }
+        Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
+    }
+}
+
+/// 保存的位置必须在某个当前显示器工作区内露出足够的可拖动区域，避免拔屏后窗口丢到屏幕外。
+fn win_rect_visible(x: i32, y: i32, w: i32, h: i32) -> bool {
+    if w < 200 || h < 150 {
+        return false;
+    }
+    unsafe {
+        let rc = RECT { left: x, top: y, right: x + w, bottom: y + h };
+        let mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONULL);
+        if mon.is_null() {
+            return false;
+        }
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(mon, &mut mi) == 0 {
+            return false;
+        }
+        let wa = mi.rcWork;
+        let overlap_w = (rc.right.min(wa.right) - rc.left.max(wa.left)).max(0);
+        let top_overlap_h = ((y + 40).min(wa.bottom) - y.max(wa.top)).max(0);
+        overlap_w >= 100 && top_overlap_h >= 20
+    }
 }
 
 fn pv_toggle() {
