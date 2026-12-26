@@ -2,7 +2,7 @@
 
 Windows 本地文件名极速搜索工具：无需管理员权限、无需安装，解压即用，适合内网和离线电脑。原生 Win32 界面，单个便携目录就能运行，不依赖 .NET 或 VC++ 运行库。
 
-当前版本 **0.3.8** · [下载与历史版本记录（GitHub Releases）](https://github.com/mon6912640/anything/releases)
+当前版本 **0.3.8** · [项目官网](https://mon6912640.github.io/anything/) · [下载与历史版本记录（GitHub Releases）](https://github.com/mon6912640/anything/releases)
 
 ## 和 Everything 有什么不同
 

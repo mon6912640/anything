@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>anything — 未来深色 UI 概念原型（非当前软件界面）</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg0: #0c1117;
+  --bg1: #121922;
+  --bg2: #18212c;
+  --bg3: #212c3a;
+  --line: #263140;
+  --line2: #39485c;
+  --ink: #eaf2f8;
+  --ink2: #b4c4d4;
+  --ink3: #92a4b8;
+  --signal: #56e6d2;
+  --signal-soft: rgba(86, 230, 210, 0.12);
+  --mono: "Cascadia Code", "JetBrains Mono", Consolas, "Microsoft YaHei", monospace;
+  --sans: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg0); color: var(--ink); font-family: var(--sans); font-size: 15px; line-height: 1.6; }
+body { padding: 32px 20px 56px; }
+.mono { font-family: var(--mono); }
+.page-head { max-width: 1100px; margin: 0 auto 20px; }
+.brand-line { display: flex; align-items: center; gap: 12px; }
+.brand { font-family: var(--mono); font-weight: 700; font-size: 24px; letter-spacing: -0.03em; }
+.tag { font-family: var(--mono); font-size: 12px; color: var(--signal); border: 1px solid rgba(86,230,210,.4); background: var(--signal-soft); padding: 2px 8px; border-radius: 2px; }
+.warn-note { margin: 12px 0 0; padding: 12px 14px; font-size: 13.5px; color: var(--ink2); background: var(--signal-soft); border: 1px solid rgba(86,230,210,.35); border-radius: 3px; }
+.warn-note strong { color: var(--ink); }
+.terminal-frame { max-width: 1100px; margin: 0 auto; background: var(--bg1); border: 1px solid var(--line2); border-radius: 4px; overflow: hidden; }
+.concept-banner { background: var(--signal-soft); color: var(--signal); font-size: 12.5px; font-weight: 600; padding: 8px 14px; border-bottom: 1px solid rgba(86,230,210,.3); }
+.terminal-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; background: var(--bg2); border-bottom: 1px solid var(--line); padding: 10px 14px; }
+.bar-left { display: flex; align-items: center; gap: 10px; }
+.sq { width: 10px; height: 10px; background: var(--signal); border-radius: 1px; }
+.bar-title { font-size: 13px; color: var(--ink2); }
+.mode-tabs { display: flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 3px; }
+.mode-tab { cursor: pointer; border: 0; background: transparent; color: var(--ink3); font-size: 12.5px; font-weight: 600; padding: 6px 12px; min-height: 34px; border-radius: 2px; }
+.mode-tab[aria-selected="true"] { background: var(--signal-soft); color: var(--signal); }
+button:focus-visible, input:focus-visible, tr:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+.search-area { padding: 12px 14px; border-bottom: 1px solid var(--line); }
+.search-box { display: flex; align-items: center; gap: 8px; background: var(--bg0); border: 1px solid var(--line2); border-radius: 3px; padding: 2px 12px; }
+.prompt { color: var(--signal); font-weight: 700; }
+.search-box input { flex: 1; min-width: 0; background: transparent; border: 0; color: var(--ink); font-size: 14px; padding: 10px 0; outline: none; }
+.icon-btn { width: 28px; height: 28px; border: 0; background: transparent; color: var(--ink3); font-size: 18px; cursor: pointer; border-radius: 2px; }
+.icon-btn:hover { background: var(--bg2); color: var(--ink); }
+.kbd { font-size: 11px; color: var(--ink3); border: 1px solid var(--line); padding: 1px 6px; border-radius: 2px; }
+.chips-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; min-height: 30px; }
+.muted-sm { color: var(--ink3); font-size: 12.5px; }
+.clear-chips { cursor: pointer; min-height: 30px; padding: 0 10px; border-radius: 3px; border: 1px solid var(--line2); background: var(--bg2); color: var(--ink2); font-size: 12px; }
+.chip-item { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 0 5px 0 10px; border: 1px solid; border-radius: 3px; font-size: 12.5px; font-weight: 550; }
+.chip-x { cursor: pointer; width: 24px; height: 24px; border: 0; background: transparent; color: inherit; font-size: 15px; border-radius: 2px; }
+.chip-x:hover { background: rgba(255,255,255,.14); }
+.presets-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.preset-btn { cursor: pointer; display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 10px; border-radius: 3px; border: 1px solid; font-size: 12.5px; font-weight: 550; }
+.preset-btn:hover, .preset-btn.on { background-color: var(--bg3) !important; border-color: currentColor !important; }
+.dot { width: 6px; height: 6px; border-radius: 50%; }
+.preset-editor { margin-top: 10px; border: 1px solid; border-radius: 3px; background: var(--bg0); padding: 12px; }
+.pe-head { display: flex; justify-content: space-between; gap: 12px; }
+.pe-hint { margin: 0; font-size: 13px; color: var(--ink); }
+.pe-ex { margin: 4px 0 10px; font-size: 12px; color: var(--ink3); word-break: break-all; }
+.pe-controls { display: flex; gap: 8px; flex-wrap: wrap; }
+.pe-input { flex: 1; min-width: 200px; min-height: 40px; background: var(--bg1); border: 1px solid var(--line2); border-radius: 3px; color: var(--ink); padding: 0 12px; font-size: 14px; outline: none; }
+.pe-btns { display: flex; gap: 8px; }
+.btn-add { cursor: pointer; border: 0; border-radius: 3px; background: var(--signal); color: #0c1a18; font-weight: 650; font-size: 14px; padding: 0 16px; min-height: 40px; }
+.btn-cancel { cursor: pointer; border: 1px solid var(--line2); border-radius: 3px; background: transparent; color: var(--ink2); font-size: 14px; padding: 0 14px; min-height: 40px; }
+.pe-err { margin: 8px 0 0; color: #fca5a5; font-size: 12px; min-height: 0; }
+.pe-err:empty { display: none; }
+.hint-line { margin: 8px 0 0; color: var(--signal); font-size: 12px; }
+.hint-line:empty { display: none; }
+.table-wrap { max-height: 340px; overflow-y: auto; }
+.result-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.result-table th { text-align: left; font-weight: 500; color: var(--ink3); font-size: 12px; background: var(--bg1); border-bottom: 1px solid var(--line); padding: 8px 12px; position: sticky; top: 0; }
+.result-table td { padding: 7px 12px; border-bottom: 1px solid rgba(38,49,64,.6); color: var(--ink2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.result-table tbody tr { cursor: pointer; }
+.result-table tbody tr:nth-child(even) { background: rgba(24,33,44,.4); }
+.result-table tbody tr:hover { background: var(--bg2); }
+.result-table tbody tr.is-selected { background: rgba(86,230,210,.16); }
+.result-table tbody tr.is-selected td { color: var(--ink); }
+.name-cell { display: flex; align-items: center; gap: 8px; }
+.trunc { overflow: hidden; text-overflow: ellipsis; }
+.file-ic { font-size: 11px; }
+.file-ic.dir { color: #facc15; }
+.file-ic.fil { color: var(--signal); }
+.sm-txt { font-size: 12px; }
+.empty-cell { text-align: center; padding: 36px 12px !important; color: var(--ink3) !important; }
+.status-bar { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding: 8px 14px; font-size: 12px; background: var(--bg2); border-top: 1px solid var(--line); color: var(--ink2); }
+.status-bar .accent { color: var(--signal); }
+.cli-toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.fmt-btns { display: flex; gap: 6px; }
+.fmt-btn { cursor: pointer; min-height: 34px; padding: 0 12px; font-size: 12.5px; border-radius: 3px; border: 1px solid var(--line2); background: var(--bg1); color: var(--ink2); }
+.fmt-btn.on { color: var(--signal); border-color: var(--signal); background: var(--signal-soft); }
+.cli-cmd { padding: 12px 14px 0; font-size: 13px; color: var(--signal); word-break: break-all; }
+.cli-out { margin: 0; padding: 12px 14px; min-height: 170px; max-height: 300px; overflow: auto; font-size: 12.5px; line-height: 1.65; color: var(--ink2); }
+.quick-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 10px 14px; background: var(--bg1); border-top: 1px solid var(--line); }
+.quick-label { color: var(--ink3); font-size: 11.5px; margin-right: 4px; }
+.quick-btn { cursor: pointer; min-height: 30px; padding: 0 8px; font-size: 12px; border-radius: 3px; border: 1px solid var(--line); background: var(--bg2); color: var(--ink2); }
+.quick-btn:hover { border-color: var(--signal); color: var(--signal); }
+@media (max-width: 860px) { .col-dir { display: none; } }
+@media (max-width: 560px) { .col-time { display: none; } body { padding: 16px 10px 32px; } .preset-btn { min-height: 44px; } }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>(()=>{var M=(e,t)=>()=>(e&&(t=e(e=0)),t);var X=(e,t)=>()=>(t||e((t={exports:{}}).exports,t),t.exports);var I,A=M(()=>{I=[{id:1,name:"设计素材",ext:"",dir:"D:\\Work",full:"D:\\Work\\设计素材",size:0,ageDays:0,isDir:!0,py:"sjsc"},{id:2,name:"项目文件",ext:"",dir:"D:\\Work",full:"D:\\Work\\项目文件",size:0,ageDays:0,isDir:!0,py:"xmwj"},{id:3,name:"anything",ext:"",dir:"D:\\dev",full:"D:\\dev\\anything",size:0,ageDays:1,isDir:!0,py:null},{id:4,name:"临时",ext:"",dir:"D:\\Downloads",full:"D:\\Downloads\\临时",size:0,ageDays:0,isDir:!0,py:"ls"},{id:5,name:"财务",ext:"",dir:"D:\\Documents",full:"D:\\Documents\\财务",size:0,ageDays:1,isDir:!0,py:"cw"},{id:6,name:"人事",ext:"",dir:"D:\\Documents",full:"D:\\Documents\\人事",size:0,ageDays:5,isDir:!0,py:"rs"},{id:7,name:"山间回响-主视觉海报.psd",ext:"psd",dir:"D:\\Work\\设计素材",full:"D:\\Work\\设计素材\\山间回响-主视觉海报.psd",size:4317184,ageDays:0,isDir:!1,py:"sjhx-zsjhb.psd"},{id:8,name:"品牌Logo-透明底.psd",ext:"psd",dir:"D:\\Work\\设计素材",full:"D:\\Work\\设计素材\\品牌Logo-透明底.psd",size:2561024,ageDays:0,isDir:!1,py:"pblogo-tmd.psd"},{id:9,name:"UI组件库封面.png",ext:"png",dir:"D:\\Work\\设计素材",full:"D:\\Work\\设计素材\\UI组件库封面.png",size:18240,ageDays:0,isDir:!1,py:"uizjkfm.png"},{id:10,name:"矢量插画-山峰.svg",ext:"svg",dir:"D:\\Work\\设计素材",full:"D:\\Work\\设计素材\\矢量插画-山峰.svg",size:642,ageDays:1,isDir:!1,py:"slch-sf.svg"},{id:11,name:"产品发布会邀请函设计.psd",ext:"psd",dir:"D:\\Work\\设计素材",full:"D:\\Work\\设计素材\\产品发布会邀请函设计.psd",size:2561024,ageDays:2,isDir:!1,py:"cpfbhyqhsj.psd"},{id:12,name:"秋季新品海报-定稿.psd",ext:"psd",dir:"D:\\Work\\设计素材",full:"D:\\Work\\设计素材\\秋季新品海报-定稿.psd",size:8642560,ageDays:3,isDir:!1,py:"qjxphb-dg.psd"},{id:13,name:"秋季新品海报-初稿.psd",ext:"psd",dir:"D:\\Work\\设计素材",full:"D:\\Work\\设计素材\\秋季新品海报-初稿.psd",size:8224768,ageDays:9,isDir:!1,py:"qjxphb-cg.psd"},{id:14,name:"banner-冬季活动.png",ext:"png",dir:"D:\\Work\\设计素材",full:"D:\\Work\\设计素材\\banner-冬季活动.png",size:1245184,ageDays:1,isDir:!1,py:"banner-djhd.png"},{id:15,name:"banner-夏季活动.jpg",ext:"jpg",dir:"D:\\Work\\设计素材",full:"D:\\Work\\设计素材\\banner-夏季活动.jpg",size:784896,ageDays:12,isDir:!1,py:"banner-xjhd.jpg"},{id:16,name:"icon-set-dark.png",ext:"png",dir:"D:\\Work\\设计素材",full:"D:\\Work\\设计素材\\icon-set-dark.png",size:96256,ageDays:5,isDir:!1,py:null},{id:17,name:"4K背景素材包.zip",ext:"zip",dir:"D:\\Work\\设计素材",full:"D:\\Work\\设计素材\\4K背景素材包.zip",size:195035136,ageDays:14,isDir:!1,py:"4kbjscb.zip"},{id:18,name:"参考图",ext:"",dir:"D:\\Work\\设计素材",full:"D:\\Work\\设计素材\\参考图",size:0,ageDays:6,isDir:!0,py:"ckt"},{id:19,name:"配色参考-01.png",ext:"png",dir:"D:\\Work\\设计素材\\参考图",full:"D:\\Work\\设计素材\\参考图\\配色参考-01.png",size:412672,ageDays:6,isDir:!1,py:"psck-01.png"},{id:20,name:"版式参考-02.jpg",ext:"jpg",dir:"D:\\Work\\设计素材\\参考图",full:"D:\\Work\\设计素材\\参考图\\版式参考-02.jpg",size:589824,ageDays:7,isDir:!1,py:"bsck-02.jpg"},{id:21,name:"山间回响-预览导出.jpg",ext:"jpg",dir:"D:\\Work\\设计素材\\导出",full:"D:\\Work\\设计素材\\导出\\山间回响-预览导出.jpg",size:88412,ageDays:0,isDir:!1,py:"sjhx-yldc.jpg"},{id:22,name:"海报印刷-30x40cm.tga",ext:"tga",dir:"D:\\Work\\设计素材\\导出",full:"D:\\Work\\设计素材\\导出\\海报印刷-30x40cm.tga",size:36126720,ageDays:2,isDir:!1,py:"hbys-30x40cm.tga"},{id:23,name:"项目立项说明书.docx",ext:"docx",dir:"D:\\Work\\项目文件",full:"D:\\Work\\项目文件\\项目立项说明书.docx",size:482304,ageDays:0,isDir:!1,py:"xmlxsms.docx"},{id:24,name:"项目需求评审纪要.md",ext:"md",dir:"D:\\Work\\项目文件",full:"D:\\Work\\项目文件\\项目需求评审纪要.md",size:4096,ageDays:0,isDir:!1,py:"xmxqpsjy.md"},{id:25,name:"项目进度甘特图.xlsx",ext:"xlsx",dir:"D:\\Work\\项目文件",full:"D:\\Work\\项目文件\\项目进度甘特图.xlsx",size:139264,ageDays:1,isDir:!1,py:"xmjdgtt.xlsx"},{id:26,name:"项目原型设计.psd",ext:"psd",dir:"D:\\Work\\项目文件",full:"D:\\Work\\项目文件\\项目原型设计.psd",size:2561024,ageDays:1,isDir:!1,py:"xmyxsj.psd"},{id:27,name:"新版官网设计规范.pdf",ext:"pdf",dir:"D:\\Work\\项目文件",full:"D:\\Work\\项目文件\\新版官网设计规范.pdf",size:2097152,ageDays:2,isDir:!1,py:"xbgwsjgf.pdf"},{id:28,name:"客户提案-12月.pptx",ext:"pptx",dir:"D:\\Work\\项目文件",full:"D:\\Work\\项目文件\\客户提案-12月.pptx",size:8388608,ageDays:4,isDir:!1,py:"khta-12y.pptx"},{id:29,name:"项目旧版备份-2025.zip",ext:"zip",dir:"D:\\Work\\项目文件\\归档",full:"D:\\Work\\项目文件\\归档\\项目旧版备份-2025.zip",size:52428800,ageDays:40,isDir:!1,py:"xmjbbf-2025.zip"},{id:30,name:"季度总结会议纪要.docx",ext:"docx",dir:"D:\\Work\\项目文件\\会议纪要",full:"D:\\Work\\项目文件\\会议纪要\\季度总结会议纪要.docx",size:65536,ageDays:20,isDir:!1,py:"jdzjhyjy.docx"},{id:31,name:"main.rs",ext:"rs",dir:"D:\\dev\\anything\\src",full:"D:\\dev\\anything\\src\\main.rs",size:184320,ageDays:0,isDir:!1,py:null},{id:32,name:"query.rs",ext:"rs",dir:"D:\\dev\\anything\\src",full:"D:\\dev\\anything\\src\\query.rs",size:98304,ageDays:0,isDir:!1,py:null},{id:33,name:"engine.rs",ext:"rs",dir:"D:\\dev\\anything\\src",full:"D:\\dev\\anything\\src\\engine.rs",size:110592,ageDays:1,isDir:!1,py:null},{id:34,name:"index.rs",ext:"rs",dir:"D:\\dev\\anything\\src",full:"D:\\dev\\anything\\src\\index.rs",size:61440,ageDays:2,isDir:!1,py:null},{id:35,name:"scan.rs",ext:"rs",dir:"D:\\dev\\anything\\src",full:"D:\\dev\\anything\\src\\scan.rs",size:57344,ageDays:1,isDir:!1,py:null},{id:36,name:"watch.rs",ext:"rs",dir:"D:\\dev\\anything\\src",full:"D:\\dev\\anything\\src\\watch.rs",size:45056,ageDays:3,isDir:!1,py:null},{id:37,name:"picture.rs",ext:"rs",dir:"D:\\dev\\anything\\src",full:"D:\\dev\\anything\\src\\picture.rs",size:40960,ageDays:5,isDir:!1,py:null},{id:38,name:"config.rs",ext:"rs",dir:"D:\\dev\\anything\\src",full:"D:\\dev\\anything\\src\\config.rs",size:32768,ageDays:2,isDir:!1,py:null},{id:39,name:"Cargo.toml",ext:"toml",dir:"D:\\dev\\anything",full:"D:\\dev\\anything\\Cargo.toml",size:1178,ageDays:1,isDir:!1,py:null},{id:40,name:"README.md",ext:"md",dir:"D:\\dev\\anything",full:"D:\\dev\\anything\\README.md",size:14053,ageDays:0,isDir:!1,py:null},{id:41,name:"LICENSE",ext:"",dir:"D:\\dev\\anything",full:"D:\\dev\\anything\\LICENSE",size:1078,ageDays:0,isDir:!1,py:null},{id:42,name:"build-dist.ps1",ext:"ps1",dir:"D:\\dev\\anything",full:"D:\\dev\\anything\\build-dist.ps1",size:6144,ageDays:4,isDir:!1,py:null},{id:43,name:"App.tsx",ext:"tsx",dir:"D:\\dev\\anything\\site\\src",full:"D:\\dev\\anything\\site\\src\\App.tsx",size:8192,ageDays:0,isDir:!1,py:null},{id:44,name:"index.css",ext:"css",dir:"D:\\dev\\anything\\site\\src",full:"D:\\dev\\anything\\site\\src\\index.css",size:4096,ageDays:0,isDir:!1,py:null},{id:45,name:"package.json",ext:"json",dir:"D:\\dev\\anything\\site",full:"D:\\dev\\anything\\site\\package.json",size:2652,ageDays:1,isDir:!1,py:null},{id:46,name:"pack-cache.bin",ext:"bin",dir:"D:\\dev\\anything\\node_modules\\.cache",full:"D:\\dev\\anything\\node_modules\\.cache\\pack-cache.bin",size:18874368,ageDays:0,isDir:!1,py:null},{id:47,name:"草稿-海报文案-v1.txt",ext:"txt",dir:"D:\\Downloads\\临时",full:"D:\\Downloads\\临时\\草稿-海报文案-v1.txt",size:2048,ageDays:0,isDir:!1,py:"cg-hbwa-v1.txt"},{id:48,name:"草稿-海报文案-v2.txt",ext:"txt",dir:"D:\\Downloads\\临时",full:"D:\\Downloads\\临时\\草稿-海报文案-v2.txt",size:2304,ageDays:0,isDir:!1,py:"cg-hbwa-v2.txt"},{id:49,name:"未命名-设计想法.txt",ext:"txt",dir:"D:\\Downloads\\临时",full:"D:\\Downloads\\临时\\未命名-设计想法.txt",size:1536,ageDays:1,isDir:!1,py:"wmm-sjxf.txt"},{id:50,name:"导出缓存.tmp",ext:"tmp",dir:"D:\\Downloads\\临时",full:"D:\\Downloads\\临时\\导出缓存.tmp",size:12582912,ageDays:0,isDir:!1,py:"dchc.tmp"},{id:51,name:"录屏-操作演示-未剪辑.mp4",ext:"mp4",dir:"D:\\Downloads\\临时",full:"D:\\Downloads\\临时\\录屏-操作演示-未剪辑.mp4",size:157286400,ageDays:1,isDir:!1,py:"lp-czys-wjj.mp4"},{id:52,name:"实验界面截图-03.png",ext:"png",dir:"D:\\Downloads\\临时",full:"D:\\Downloads\\临时\\实验界面截图-03.png",size:384512,ageDays:0,isDir:!1,py:"syjmjt-03.png"},{id:53,name:"未提交-测试包.zip",ext:"zip",dir:"D:\\Downloads\\临时",full:"D:\\Downloads\\临时\\未提交-测试包.zip",size:12582912,ageDays:2,isDir:!1,py:"wtj-csb.zip"},{id:54,name:"2026年工作总结.pdf",ext:"pdf",dir:"D:\\Documents\\财务",full:"D:\\Documents\\财务\\2026年工作总结.pdf",size:486400,ageDays:2,isDir:!1,py:"2026ngzzj.pdf"},{id:55,name:"差旅报销明细-12月.xlsx",ext:"xlsx",dir:"D:\\Documents\\财务",full:"D:\\Documents\\财务\\差旅报销明细-12月.xlsx",size:98304,ageDays:1,isDir:!1,py:"clbxmx-12y.xlsx"},{id:56,name:"差旅报销明细-11月.xlsx",ext:"xlsx",dir:"D:\\Documents\\财务",full:"D:\\Documents\\财务\\差旅报销明细-11月.xlsx",size:94208,ageDays:32,isDir:!1,py:"clbxmx-11y.xlsx"},{id:57,name:"发票汇总-12月.pdf",ext:"pdf",dir:"D:\\Documents\\财务",full:"D:\\Documents\\财务\\发票汇总-12月.pdf",size:1228800,ageDays:3,isDir:!1,py:"fphz-12y.pdf"},{id:58,name:"财务报表-第四季度.xlsx",ext:"xlsx",dir:"D:\\Documents\\财务",full:"D:\\Documents\\财务\\财务报表-第四季度.xlsx",size:256e3,ageDays:8,isDir:!1,py:"cwbb-dsjd.xlsx"},{id:59,name:"旅行攻略-云南.docx",ext:"docx",dir:"D:\\Documents\\财务",full:"D:\\Documents\\财务\\旅行攻略-云南.docx",size:167936,ageDays:15,isDir:!1,py:"lxgl-yn.docx"},{id:60,name:"人事花名册-2026.xlsx",ext:"xlsx",dir:"D:\\Documents\\人事",full:"D:\\Documents\\人事\\人事花名册-2026.xlsx",size:204800,ageDays:11,isDir:!1,py:"rshmc-2026.xlsx"}]});function R(e){let t=new Set,i=[];for(let s of e.split(/[;,\s]+/)){let n=s.trim().replace(/^\.+/,"").toLowerCase();n&&!t.has(n)&&(t.add(n),i.push(n))}return i}function W(e,t){let i=k[e],s=t.trim();if(e==="file")return{label:"只看文件",cond:"file:"};if(e==="folder")return{label:"只看文件夹",cond:"folder:"};if(!s)return{error:`请输入内容（${i.placeholder||"搜索条件"}）`};switch(e){case"general":return{label:`筛选：${s}`,cond:s};case"ext":{let n=R(s);return n.length?{label:`扩展名：${n.join(", ")}`,cond:`ext:${n.join(";")}`}:{error:"请输入有效的扩展名（如 png 或 png, jpg）。"}}case"size":{let r=s.toLowerCase().startsWith("size:")?s:s.startsWith(">")||s.startsWith("<")||s.startsWith("=")||s.includes("..")?`size:${s}`:`size:>${s}`;return{label:`文件大小：${s}`,cond:r}}case"dm":return{label:`修改时间：${s}`,cond:s.toLowerCase().startsWith("dm:")?s:`dm:${s}`};case"exclude":{let n=s.replace(/^!+/,"").trim();if(!n)return{error:"请输入要排除的词。"};let r=/\s/.test(n)?`"!${n}"`:`!${n}`;return{label:`排除词：${n}`,cond:r}}case"under":return{label:`限定目录：${s}`,cond:s.toLowerCase().startsWith("under:")?s:`under:${s}`};case"path":case"path-exclude":{let n=s.replace(/^!+/,"").trim();if(n=n.replace(/^dirpath:/i,"").replace(/^path:/i,"").trim(),!n)return{error:e==="path"?"请输入目录路径片段。":"请输入要排除的目录路径片段。"};let r=`dirpath:${n}`,l=e==="path"?r:`!${r}`;return{label:`${i.label}：${s}`,cond:l}}}}function S(e,t){if(t.kind==="ext"){let i=e.find(s=>s.kind==="ext");if(i){let s=R(`${i.cond.slice(4)};${t.cond.slice(4)}`);return e.map(n=>n.kind==="ext"?{...n,label:`扩展名：${s.join(", ")}`,cond:`ext:${s.join(";")}`}:n)}}return t.kind==="size"||t.kind==="dm"?[...e.filter(i=>i.kind!==t.kind),t]:t.kind==="file"||t.kind==="folder"?[...e.filter(i=>i.kind!=="file"&&i.kind!=="folder"),t]:[...e,t]}var T,k,K=M(()=>{T=[{kind:"general",label:"通用",color:"#60a5fa",hint:"说明：直接输入搜索语法（进阶用法），输入内容原样作为筛选条件。",example:"举例：ext:png;pdf、size:>10mb、*.rs、!草稿、regex:^a.*\\.rs$",placeholder:"输入查询语法，回车或点确定"},{kind:"ext",label:"扩展名",color:"#4ade80",hint:"说明：按扩展名筛选，只填扩展名本身即可，不需要写 ext:。",example:"举例：输入 png 或 .png；多个扩展名用逗号或分号分隔，如 png, jpg",placeholder:"输入扩展名，如 png"},{kind:"size",label:"文件大小",color:"#c084fc",hint:"说明：只填数值和单位（如 10mb）默认表示大于该值；也可写比较符或范围。",example:"举例：10mb（大于 10MB）、>=2gb、500kb..5mb",placeholder:"输入大小，如 10mb"},{kind:"dm",label:"修改时间",color:"#2dd4bf",hint:"说明：按最后修改时间筛选，支持相对时间、具体日期或日期区间。",example:"举例：today、week、month、2026-01-01、>2026-06-01",placeholder:"输入时间条件，如 today"},{kind:"under",label:"限定目录",color:"#d6a875",hint:"说明：只在指定目录下面筛选（路径整体当字面量，支持空格与中文）。",example:"举例：D:\\Work、C:\\Users\\me\\My Documents",placeholder:"输入完整目录路径，如 D:\\Work"},{kind:"path",label:"路径包含",color:"#fb7185",hint:"说明：只在目录路径部分匹配（不算文件名），不用写 dirpath:；目录自身也能被匹配。",example:"举例：输入 src 或 \\src\\（带斜杠只匹配整级目录名）；文件名里含 src 不算。",placeholder:"输入目录路径片段，如 src"},{kind:"path-exclude",label:"路径排除",color:"#f87171",hint:"说明：排除目录路径含该片段的项（目录及子项一起排除，不误伤文件名含该词的文件）。",example:"举例：输入 node_modules，排除它整个目录；名叫 node_modules指南.txt 的文件不受影响。",placeholder:"输入要排除的目录路径片段"},{kind:"exclude",label:"排除词",color:"#fb923c",hint:"说明：排除文件名中包含该词的结果，只填要排除的词本身。",example:"举例：输入 tmp 排除名字含 tmp 的项；含空格的词组会自动加引号。",placeholder:"输入要从文件名排除的词"},{kind:"file",label:"只看文件",color:"#a5b4fc",hint:"说明：只看文件、不显示文件夹；无需输入，直接点击“添加卡片”即可。",example:"举例：适合文件太多时快速过滤掉子文件夹。",placeholder:"",noInput:!0},{kind:"folder",label:"只看文件夹",color:"#facc15",hint:"说明：只看文件夹、不显示文件；无需输入，直接点击“添加卡片”即可。",example:"举例：适合查找同名项目目录、排查重复文件夹。",placeholder:"",noInput:!0}],k=Object.fromEntries(T.map(e=>[e.kind,e]))});function _(e,t){if(t)return"";if(e<1024)return`${e} B`;let i=e/1024;if(i<1024)return`${i<10?i.toFixed(1):Math.round(i).toLocaleString("en-US")} KB`;let s=i/1024;return s<1024?`${s.toFixed(2)} MB`:`${(s/1024).toFixed(2)} GB`}function $(e){let t=new Date;if(t.setHours(20-e%8,15+e*7%44,0,0),e===0){let l=new Date;t.setHours(l.getHours(),l.getMinutes(),0,0),t.getTime()>l.getTime()&&t.setTime(l.getTime()-300*1e3)}t.setDate(t.getDate()-e);let i=l=>String(l).padStart(2,"0"),s=t.getFullYear(),n=i(t.getMonth()+1),r=i(t.getDate());return{label:`${s}/${n}/${r} ${i(t.getHours())}:${i(t.getMinutes())}`,iso:`${s}-${n}-${r}`}}function q(e){let t=e.trim().toLowerCase().match(/^(\d+(?:\.\d+)?)\s*(b|kb|k|mb|m|gb|g|tb|t)?$/);if(!t)return null;let i=parseFloat(t[1]),s=t[2]||"b",n=s.startsWith("k")?1024:s.startsWith("m")?1024**2:s.startsWith("g")?1024**3:s.startsWith("t")?1024**4:1;return i*n}function Z(e,t){let i=t.trim().toLowerCase(),s=i.split("..");if(s.length===2){let o=q(s[0]),u=q(s[1]);return o===null||u===null?!1:e.size>=o&&e.size<=u}let n=i.match(/^(>=|<=|>|<|=)?(.+)$/);if(!n)return!1;let r=n[1]||">",l=q(n[2]);if(l===null)return!1;switch(r){case">":return e.size>l;case">=":return e.size>=l;case"<":return e.size<l;case"<=":return e.size<=l;default:return e.size===l}}function ee(e,t){let i=t.trim().toLowerCase(),s=$(e.ageDays),n=$(0).iso;switch(i){case"today":return e.ageDays===0;case"yesterday":return e.ageDays===1;case"week":return e.ageDays<=7;case"month":return e.ageDays<=31;case"year":return e.ageDays<=366}if(i.startsWith(">="))return s.iso>=i.slice(2);if(i.startsWith(">"))return s.iso>i.slice(1);if(i.startsWith("<="))return s.iso<=i.slice(2);if(i.startsWith("<"))return s.iso<i.slice(1);if(i.includes("..")){let[r,l]=i.split("..");return s.iso>=r&&s.iso<=l}return s.iso.startsWith(i)&&n!==""}function te(e){let t=e.replace(/[.+^${}()|[\]\\]/g,"\\$&").replace(/\*/g,".*").replace(/\?/g,".");try{return new RegExp(`^${t}$`,"i")}catch{return/$^/}}function se(e){let t=e.trim();if(!t)return null;let i=!1;(t.startsWith("!")||t.startsWith('"!')&&t.endsWith('"'))&&(i=!0,t=t.slice(1)),t.length>=2&&t.startsWith('"')&&t.endsWith('"')&&(t=t.slice(1,-1));let s=t.toLowerCase(),n;if(s.startsWith("under:")){let r=t.slice(6).trim().replace(/[\\/]+$/,"");n=l=>l.full.toLowerCase().startsWith((r+"\\").toLowerCase())}else if(s.startsWith("dirpath:")){let r=t.slice(8).toLowerCase();n=l=>((l.isDir?l.full:l.dir)+"\\").toLowerCase().includes(r)}else if(s.startsWith("path:")){let r=t.slice(5).toLowerCase();n=l=>l.full.toLowerCase().includes(r)}else if(s.startsWith("ext:")){let r=t.slice(4).split(/[;,]/).map(l=>l.trim().replace(/^\./,"").toLowerCase()).filter(Boolean);n=l=>!l.isDir&&r.includes(l.ext)}else if(s.startsWith("size:")){let r=t.slice(5);n=l=>Z(l,r)}else if(s.startsWith("dm:")){let r=t.slice(3);n=l=>ee(l,r)}else if(s.startsWith("regex:")){let r=t.slice(6),l=!1;r.toLowerCase().startsWith("path:")&&(r=r.slice(5),l=!0);let o=null;try{o=new RegExp(r,"i")}catch{o=null}n=u=>o?o.test(l?u.full:u.name):(l?u.full:u.name).toLowerCase().includes(r.toLowerCase())}else if(s==="file:")n=r=>!r.isDir;else if(s==="folder:")n=r=>r.isDir;else if(t.includes("\\")){let r=t.toLowerCase();n=l=>l.full.toLowerCase().includes(r)}else if(t.includes("*")||t.includes("?")){let r=te(t);n=l=>r.test(l.name)}else{let r=t.toLowerCase();n=l=>!!(l.name.toLowerCase().includes(r)||l.py&&r.length>=2&&/^[a-z0-9]+$/.test(r)&&l.py.includes(r))}return{raw:e,neg:i,test:i?r=>!n(r):n}}function ie(e){let t=e.trim();if(!t)return[];let i=[],s="",n=!1;for(let o=0;o<t.length;o++){let u=t[o];u==='"'?(n=!n,s+=u):/\s/.test(u)&&!n?s&&(i.push(s),s=""):s+=u}s&&i.push(s);let r=[];for(let o=0;o<i.length;o++){if(i[o].toLowerCase().startsWith("under:")){r.push(i.slice(o).join(" "));break}r.push(i[o])}let l=[];for(let o of r){let u=o.split("|"),C=[];for(let V of u){let F=se(V);F&&C.push(F)}C.length&&l.push(C)}return l}function B(e,t){let i=ie(t);return i.length?i.every(s=>s.some(n=>n.test(e))):!0}function U(e,t,i){let s=i.map(n=>n.cond);return e.filter(n=>B(n,t)&&s.every(r=>B(n,r)))}function ne(e){return/\s/.test(e)&&!e.includes('"')?`"${e}"`:e}function N(e,t,i){let s=["ae"];i==="json"&&s.push("-json","-size"),s.push("-n","20"),(t.some(r=>r.kind==="dm")||e.toLowerCase().includes("dm:"))&&s.push("-s","date","-desc");let n=r=>{let l=ne(r);return r.includes(";")&&!l.startsWith('"')?`"${r}"`:l};e.trim()&&s.push(n(e.trim()));for(let r of t)s.push(n(r.cond));return s.join(" ")}var Q=M(()=>{});var oe=X(()=>{A();K();Q();var p=e=>e.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");function O(e,t,i){let s=W(e,t),n=k[e];return"label"in s?{id:i,kind:e,label:s.label,cond:s.cond,color:n.color}:{id:i,kind:e,label:n.label,cond:t,color:n.color}}var re={general:"ext:rs !test",ext:"png",size:"10mb",dm:"today",under:"D:\\Work",path:"src","path-exclude":"node_modules",exclude:"草稿",file:"",folder:""},G=[{label:"xmwj（拼音首字母）",q:"xmwj"},{label:"海报 !初稿",q:"海报 !初稿"},{label:"*.rs",q:"*.rs"},{label:"size:>10mb",q:"size:>10mb"},{label:"dm:today",q:"dm:today"},{label:"dirpath:src",q:"dirpath:src"}],le=document.getElementById("app");le.innerHTML=`
+  <div class="page-head">
+    <div class="brand-line"><span class="brand">anything</span><span class="tag">未来 UI 概念原型</span></div>
+    <p class="warn-note"><strong>先说明：</strong>这是一份独立保存的网页交互概念稿，用来探讨 anything 后续桌面界面的深色方向，<strong>不是当前 v0.3.8 软件的实际界面</strong>（当前界面为原生 Win32 经典窗口）。下方所有数据均为内置的 60 条虚构文件。</p>
+  </div>
+
+  <div class="terminal-frame">
+    <div class="concept-banner">概念 UI 原型预览 · 非当前软件实际界面</div>
+    <div class="terminal-bar">
+      <div class="bar-left">
+        <span class="sq" aria-hidden="true"></span>
+        <span class="mono bar-title">ui-concept-preview.html — mock-index (60 items)</span>
+      </div>
+      <div class="mode-tabs" role="tablist" aria-label="演示视图切换">
+        <button type="button" role="tab" id="tab-gui" aria-selected="true" class="mode-tab">概念界面（非实拍）</button>
+        <button type="button" role="tab" id="tab-cli" aria-selected="false" class="mode-tab">ae 命令模拟</button>
+      </div>
+    </div>
+
+    <div class="search-area">
+      <div class="search-box">
+        <span class="prompt mono" aria-hidden="true">&gt;</span>
+        <input id="q-input" type="text" class="mono" placeholder="搜索文件名：支持拼音首字母、通配符、ext: size: dm: 等（也可点下方条件卡片）" aria-label="模拟搜索输入框" autocomplete="off" spellcheck="false" />
+        <button type="button" id="q-clear" class="icon-btn" aria-label="清空搜索词">×</button>
+        <kbd class="mono kbd">Esc</kbd>
+      </div>
+
+      <div id="chips-row" class="chips-row" aria-live="polite"></div>
+
+      <div class="presets-row" role="group" aria-label="筛选预设标签">
+        ${T.map(e=>`
+          <button type="button" class="preset-btn" data-preset="${e.kind}" style="color:${e.color};border-color:${e.color}55;background-color:${e.color}10">
+            <span class="dot" style="background:${e.color}"></span>${p(e.label)}
+          </button>`).join("")}
+      </div>
+
+      <div id="preset-panel-wrap"></div>
+      <p id="hint-line" class="hint-line" role="status"></p>
+    </div>
+
+    <div id="view-gui">
+      <div class="table-wrap">
+        <table class="result-table" aria-label="概念原型模拟结果列表">
+          <thead>
+            <tr><th style="width:32%">名称</th><th class="col-dir">路径</th><th style="width:96px">大小</th><th class="col-time" style="width:140px">修改时间</th></tr>
+          </thead>
+          <tbody id="result-body"></tbody>
+        </table>
+      </div>
+      <div class="status-bar">
+        <span id="selected-info" class="mono">未选中任何项</span>
+        <span id="result-count" class="mono accent"></span>
+      </div>
+    </div>
+
+    <div id="view-cli" hidden>
+      <div class="cli-toolbar">
+        <div class="fmt-btns">
+          <button type="button" id="fmt-txt" class="fmt-btn">每行完整路径</button>
+          <button type="button" id="fmt-json" class="fmt-btn">-json -size</button>
+        </div>
+        <button type="button" id="copy-cmd" class="fmt-btn">复制 ae 命令</button>
+      </div>
+      <div class="cli-cmd mono" id="cli-cmd-text"></div>
+      <pre class="cli-out mono" id="cli-output"></pre>
+      <div class="status-bar" id="cli-status"></div>
+    </div>
+
+    <div class="quick-row">
+      <span class="quick-label">试试（会清空当前卡片）：</span>
+      ${G.map((e,t)=>`<button type="button" class="quick-btn mono" data-quick="${t}" title="载入此示例关键词并清空条件卡片">${p(e.label)}</button>`).join("")}
+    </div>
+  </div>
+`;var a=e=>document.querySelector(e),h=a("#q-input"),x="",d=[O("ext","psd, png","init-ext"),O("exclude","草稿","init-ex")],b="gui",w="txt",m=null,c=null,L="",z=null,J=1,H;function D(e){a("#hint-line").textContent=e,H!==void 0&&window.clearTimeout(H),H=window.setTimeout(()=>{a("#hint-line").textContent=""},3600)}function P(){return U(I,x,d)}function y(){let e=a("#chips-row");if(!d.length){e.innerHTML='<span class="muted-sm">当前没有条件卡片 — 点下面的彩色预设按钮加一张试试：</span>';return}e.innerHTML='<button type="button" class="clear-chips" data-clear-chips="1">清空全部</button>'+d.map(t=>`
+      <span class="chip-item" style="color:${t.color};border-color:${t.color}66;background:${t.color}1a">
+        ${p(t.label)}
+        <button type="button" class="chip-x" data-rm-chip="${p(t.id)}" aria-label="删除条件卡片 ${p(t.label)}">×</button>
+      </span>`).join("")}function g(){let e=P();e.length?e.some(i=>i.id===m)||(m=e[0].id):m=null;let t=a("#result-body");e.length?t.innerHTML=e.map(i=>`
+      <tr data-row-id="${i.id}" tabindex="0" aria-selected="${i.id===m}" class="${i.id===m?"is-selected":""}">
+        <td title="${p(i.name)}"><span class="name-cell"><span class="file-ic ${i.isDir?"dir":"fil"}">${i.isDir?"▸":"▪"}</span><span class="trunc">${p(i.name)}</span></span></td>
+        <td class="col-dir" title="${p(i.dir)}">${p(i.dir)}</td>
+        <td class="mono sm-txt">${_(i.size,i.isDir)}</td>
+        <td class="mono col-time sm-txt">${$(i.ageDays).label}</td>
+      </tr>`).join(""):t.innerHTML='<tr><td colspan="4" class="empty-cell">没有匹配的结果（条件可能叠加过严）— <button type="button" class="clear-chips" data-clear-chips="1">清空条件卡片重试</button></td></tr>',a("#result-count").textContent=`${e.length} 个对象`,E(e)}function E(e=P()){let t=e.find(i=>i.id===m)??null;a("#selected-info").textContent=t?`已选中：${t.full}`:"未选中任何项",document.querySelectorAll("#result-body tr[data-row-id]").forEach(i=>{let s=Number(i.dataset.rowId)===m;i.classList.toggle("is-selected",s),i.setAttribute("aria-selected",String(s))})}function f(){let e=N(x,d,w);a("#cli-cmd-text").textContent=`PS D:\\> ${e}`,a("#copy-cmd").dataset.cmd=e;let t=P(),i=t.slice(0,20),s=w==="txt"?i.map(n=>n.full).join(`
+`):t.length===0?"[]":`[
+`+i.map((n,r)=>{let l=$(n.ageDays).label.replace(/\//g,"-")+":00";return`  {"path":${JSON.stringify(n.full)},"type":"${n.isDir?"folder":"file"}","size":${n.isDir?0:n.size},"date_modified":"${l}"}${r<i.length-1?",":""}`}).join(`
+`)+`
+]`;a("#cli-output").textContent=s||"(无匹配结果)",a("#cli-status").innerHTML=`<span>退出码 0（成功） · 命令与条件卡片实时同步</span><span>模拟数据 · 共命中 ${t.length} 条，输出前 ${i.length} 条</span>`,a("#fmt-txt").classList.toggle("on",w==="txt"),a("#fmt-json").classList.toggle("on",w==="json")}function j(){a("#tab-gui").setAttribute("aria-selected",String(b==="gui")),a("#tab-cli").setAttribute("aria-selected",String(b==="cli")),a("#view-gui").hidden=b!=="gui",a("#view-cli").hidden=b!=="cli"}function v(){let e=a("#preset-panel-wrap");if(!c){e.innerHTML="",document.querySelectorAll("[data-preset]").forEach(s=>{let n=s.dataset.preset===c;s.classList.toggle("on",n)});return}let t=k[c];document.querySelectorAll("[data-preset]").forEach(s=>{s.classList.toggle("on",s.dataset.preset===c)}),e.innerHTML=`
+    <div class="preset-editor" style="border-color:${t.color}55">
+      <div class="pe-head">
+        <div>
+          <p class="pe-hint">${p(t.hint)}</p>
+          <p class="pe-ex mono">${p(t.example)}</p>
+        </div>
+        <button type="button" class="icon-btn" data-preset-cancel="1" aria-label="关闭预设输入面板">×</button>
+      </div>
+      <div class="pe-controls">
+        <input type="text" id="preset-val" class="mono pe-input" value="${p(L)}" placeholder="${p(t.placeholder)}" aria-label="${p(t.label)}筛选值" />
+        <div class="pe-btns">
+          <button type="button" class="btn-add" data-preset-submit="1">添加卡片</button>
+          <button type="button" class="btn-cancel" data-preset-cancel="1">取消</button>
+        </div>
+      </div>
+      <p class="pe-err" role="alert">${z?p(z):""}</p>
+    </div>`;let i=a("#preset-val");i.addEventListener("input",()=>{L=i.value,z=null;let s=e.querySelector(".pe-err");s&&(s.textContent="")}),i.addEventListener("keydown",s=>{s.key==="Enter"?(s.preventDefault(),Y()):s.key==="Escape"&&(s.preventDefault(),c=null,v())}),window.setTimeout(()=>i.focus(),20)}function ae(e){let t=k[e];if(t.noInput){let i=W(e,"");"label"in i&&(d=S(d,{id:`c${J++}`,kind:e,color:t.color,label:i.label,cond:i.cond}),y(),g(),f(),D(`已添加「${t.label}」卡片`));return}if(c===e){c=null,v();return}c=e,L=re[e],z=null,v()}function Y(){if(!c)return;let e=W(c,L);if("error"in e){z=e.error,v();return}let t=k[c],i={id:`c${J++}`,kind:c,color:t.color,label:e.label,cond:e.cond},s=d.length,n=c;d=S(d,i),c=null,z=null,v(),y(),g(),f(),n==="ext"&&d.length===s?D("已合并进现有「扩展名」卡片"):d.length===s?D("已替换同类型卡片（大小/时间只保留最新一张）"):D(`已添加「${i.label}」卡片`)}h.addEventListener("input",()=>{x=h.value,a("#hint-line").textContent="",g(),f()});h.addEventListener("keydown",e=>{e.key==="Escape"&&(e.preventDefault(),d.length?(d=[],D("Esc 第一步：已清空全部条件卡片（保留搜索词）")):x?(x="",h.value="",D("Esc 第二步：已清空搜索词（再按 Esc 将隐藏主窗口）")):D("Esc 第三步：真实软件此时缩回系统托盘，原型页面为你保持打开"),y(),g(),f())});a("#q-clear").addEventListener("click",()=>{x="",h.value="",g(),f(),h.focus()});a("#chips-row").addEventListener("click",e=>{let t=e.target,i=t.closest("[data-rm-chip]");if(i){d=d.filter(s=>s.id!==i.dataset.rmChip),y(),g(),f();return}t.closest("[data-clear-chips]")&&(d=[],y(),g(),f())});document.querySelectorAll("[data-preset]").forEach(e=>{e.addEventListener("click",()=>ae(e.dataset.preset))});a("#preset-panel-wrap").addEventListener("click",e=>{let t=e.target;t.closest("[data-preset-submit]")?Y():t.closest("[data-preset-cancel]")&&(c=null,v())});a("#tab-gui").addEventListener("click",()=>{b="gui",j()});a("#tab-cli").addEventListener("click",()=>{b="cli",j(),f()});a("#fmt-txt").addEventListener("click",()=>{w="txt",f()});a("#fmt-json").addEventListener("click",()=>{w="json",f()});a("#copy-cmd").addEventListener("click",async()=>{let e=a("#copy-cmd").dataset.cmd||"";try{await navigator.clipboard.writeText(e),a("#copy-cmd").textContent="已复制命令",window.setTimeout(()=>{a("#copy-cmd").textContent="复制 ae 命令"},1600)}catch{D("浏览器限制了剪贴板权限，请手动选中命令复制")}});a("#result-body").addEventListener("click",e=>{let t=e.target;if(t.closest("[data-clear-chips]")){d=[],y(),g(),f();return}let i=t.closest("tr[data-row-id]");i&&(m=Number(i.dataset.rowId),E())});a("#result-body").addEventListener("keydown",e=>{let t=e.target.closest("tr[data-row-id]");if(!t)return;let i=Number(t.rowIndex)-1,s=a("#result-body").querySelectorAll("tr[data-row-id]");e.key==="ArrowDown"&&i+1<s.length?(e.preventDefault(),m=Number(s[i+1].dataset.rowId),E(),s[i+1].focus()):e.key==="ArrowUp"&&i>0&&(e.preventDefault(),m=Number(s[i-1].dataset.rowId),E(),s[i-1].focus())});document.querySelectorAll("[data-quick]").forEach(e=>{e.addEventListener("click",()=>{let t=G[Number(e.dataset.quick)];x=t.q,h.value=x,d=[],b="gui",c=null,j(),v(),y(),g(),f(),D(`已载入示例「${t.q}」并清空条件卡片`)})});j();y();g();f()});oe();})();
+</script>
+</body>
+</html>

@@ -89,6 +89,8 @@ cargo test --bin anything -- --ignored
 | `src/bin/ae.rs` | 命令行工具：参数解析、`quote_term`、输出格式（txt/csv/tsv/json）、UTF-8 / `-ansi`、管道优先 `-offline` 回退读文件。 |
 | `src/bin/bench.rs` | 开发用扫描/实时更新/百万压力/图片解码基准工具。 |
 
+官网静态站源码在 `site/`（React + Vite，`base: './'`），由 `.github/workflows/pages.yml` 在推送 `main` 且改动 `site/**` 时自动部署到 GitHub Pages；与根目录 Rust 程序的 `dist/` 打包目录互不相关。官网只展示真实界面实拍与功能说明，**不要把概念界面混进介绍页**；未来深色 UI 概念交互原型单独放在 `docs/ui-concept-preview.html`（零外部依赖单文件，双击可离线打开，页面内已注明非当前软件界面）。改官网文案时以真实代码/README 为准，不要把测试截图数据当真实承诺。项目许可证为根目录 `LICENSE`（MIT）。
+
 ## 关键不变量与易踩的坑
 
 1. **SoA 索引对齐**：`names`（每项带尾部 0）与 `folded` 逐字节对齐，`off` 长度为 `len() + 1`；`parent`、`flags`、`size`、`mtime` 与条目下标一一对应。删除走 `F_DEL` 标记并累计 `deleted`，保存或重建时才清理压缩，不要在遍历时随手改下标。
