@@ -197,3 +197,19 @@ powershell -ExecutionPolicy Bypass -File build-dist.ps1
 ```
 
 生成 `dist\anything-<版本>-portable.zip`。打包脚本会检查压缩目录中不含 `settings.ini`、`settings.ini.bak`、`index.bin` 和 `ui.ini`，避免升级覆盖用户数据。
+
+### 没有 VS Build Tools 的机器（可选 MinGW 路线）
+
+默认构建和正式发布仍使用上面的 MSVC 工具链，以下方式仅供没装 VS Build Tools、但装有 MinGW-w64（含 `windres`）的电脑本地使用：
+
+```
+cargo build --release --target x86_64-pc-windows-gnu
+```
+
+需要 `windres` 在 `PATH` 中，或用环境变量 `WINDRES=<windres.exe 完整路径>` 指定。GNU 目标下 `build.rs` 同样会嵌入图标、manifest 和版本信息，找不到 `windres` 会直接编译失败。产物在 `target\x86_64-pc-windows-gnu\release\`，仅依赖系统自带 DLL，可直接拷到 Win10/11 运行。
+
+用 MinGW 打便携包给打包脚本加 `-Target` 参数即可（不传 `-Target` 时默认仍是 MSVC）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build-dist.ps1 -Target x86_64-pc-windows-gnu
+```
