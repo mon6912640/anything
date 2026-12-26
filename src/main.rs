@@ -288,6 +288,10 @@ struct App {
     pending: Arc<Mutex<Option<Pending>>>,
     sort_col: SortCol,
     sort_desc: bool,
+    /// 列宽处于自动铺满模式；用户手动拖动过列宽后改为 false，本次运行不再自动重排
+    cols_auto: bool,
+    /// 正在由程序设置列宽（避免把程序触发的 HDN_ITEMCHANGED 当成用户手动调整）
+    setting_cols: bool,
     last_changes: u64,
     last_refresh: Instant,
     refresh_wanted: bool,
@@ -449,6 +453,8 @@ fn main() {
         pending: Arc::new(Mutex::new(None)),
         sort_col: SortCol::Name,
         sort_desc: false,
+        cols_auto: true,
+        setting_cols: false,
         last_changes: 0,
         last_refresh: Instant::now(),
         refresh_wanted: false,
@@ -567,6 +573,7 @@ fn main() {
         if let Some(r) = current_normal_rect(hwnd) {
             app().win_rect = Some(r);
         }
+        fit_columns(true);
         let h = hwnd as isize;
         engine.set_notify(Box::new(move |n| {
             PostMessageW(h as HWND, WM_APP_INDEX, n as usize, 0);
@@ -700,10 +707,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 send(a.edit, WM_SETFONT, a.font_big as usize, 1);
                 send(a.list, WM_SETFONT, a.font as usize, 1);
                 send(a.status, WM_SETFONT, a.font as usize, 1);
+                a.setting_cols = true;
                 for c in 0..4 {
                     let w = send(a.list, LVM_GETCOLUMNWIDTH, c, 0) as i32;
                     send(a.list, LVM_SETCOLUMNWIDTH, c, (w * a.dpi as i32 / old as i32) as isize);
                 }
+                a.setting_cols = false;
                 let r = &*(lp as *const RECT);
                 SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 return 0;
@@ -841,6 +850,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if msg == WM_LBUTTONUP {
                         ReleaseCapture();
                     }
+                    let pw = a.pv.split.right - a.pv.split.left;
+                    if pw > 0 {
+                        a.pv.width = (pw * 96 / a.dpi as i32).max(160);
+                    }
                     ui_save();
                 }
                 return 0;
@@ -962,7 +975,7 @@ unsafe fn create_children(hwnd: HWND) {
         let ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP | LVS_EX_HEADERDRAGDROP;
         send(a.list, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as usize, ex as isize);
         send(a.list, WM_SETFONT, a.font as usize, 1);
-        let cols: [(&str, i32, i32); 4] = [("名称", 300, LVCFMT_LEFT), ("路径", 480, LVCFMT_LEFT), ("大小", 100, LVCFMT_RIGHT), ("修改时间", 140, LVCFMT_LEFT)];
+        let cols: [(&str, i32, i32); 4] = [("名称", 260, LVCFMT_LEFT), ("路径", 340, LVCFMT_LEFT), ("大小", 96, LVCFMT_RIGHT), ("修改时间", 126, LVCFMT_LEFT)];
         for (i, (t, w, fmt)) in cols.iter().enumerate() {
             let mut txt = wide(t);
             let col = LVCOLUMNW {
@@ -1015,8 +1028,14 @@ unsafe fn layout() {
         let lh = (h - top - sh).max(0);
         if a.pv.on {
             let gap = scale(6);
-            let pw = scale(a.pv.width).min(w - gap - scale(160)).max(scale(160)).min(w);
-            let lw = (w - pw - gap).max(0);
+            // 列表至少保住约 380 逻辑像素宽，避免预览面板把结果列挤没。
+            let min_pw = scale(160);
+            let min_lw = scale(380);
+            let avail_w = (w - gap).max(0);
+            let min_pw_eff = min_pw.min(avail_w);
+            let max_pw = (avail_w - min_lw).max(min_pw_eff);
+            let pw = scale(a.pv.width).clamp(min_pw_eff, max_pw).min(avail_w);
+            let lw = (avail_w - pw).max(0);
             MoveWindow(a.list, 0, top, lw, lh, 1);
             MoveWindow(a.pv.hwnd, w - pw, top, pw, lh, 1);
             ShowWindow(a.pv.hwnd, SW_SHOWNA);
@@ -1028,6 +1047,98 @@ unsafe fn layout() {
             ShowWindow(a.pv.hwnd, SW_HIDE);
             a.pv.split = std::mem::zeroed();
         }
+        if a.cols_auto {
+            fit_columns(false);
+        }
+    }
+}
+
+/// 计算 4 列宽度，保证总宽恰好等于列表可视宽度。大小/修改时间固定，名称按内容或当前比例伸缩，路径拿剩余。
+fn alloc_columns(avail: i32, cur_np: [i32; 2], measured_name: Option<i32>, size_w: i32, date_w: i32, min_name: i32, min_path: i32) -> [i32; 4] {
+    let avail = avail.max(0);
+    let fixed = (size_w + date_w).max(1);
+    if avail < size_w + date_w + min_name + min_path {
+        let s = (avail * size_w / fixed).clamp(0, avail);
+        let d = (avail * date_w / fixed).clamp(0, avail - s);
+        let rem = avail - s - d;
+        let n = rem / 2;
+        return [n, rem - n, s, d];
+    }
+    let rest = avail - size_w - date_w;
+    let max_n = (rest - min_path).min(avail * 45 / 100).max(min_name);
+    let n = match measured_name {
+        Some(w) => w.clamp(min_name, max_n),
+        None => {
+            let cur_sum = (cur_np[0] + cur_np[1]).max(1);
+            let want = cur_np[0].max(0) * rest / cur_sum;
+            want.clamp(min_name, max_n)
+        }
+    };
+    [n, rest - n, size_w, date_w]
+}
+
+fn fit_columns(fit_name: bool) {
+    let a = app();
+    if a.list.is_null() {
+        return;
+    }
+    unsafe {
+        let hdr = send(a.list, LVM_GETHEADER, 0, 0) as HWND;
+        let mut rc: RECT = std::mem::zeroed();
+        if !hdr.is_null() {
+            GetClientRect(hdr, &mut rc);
+        } else {
+            GetClientRect(a.list, &mut rc);
+        }
+        let avail = rc.right - rc.left;
+        if avail <= 0 {
+            return;
+        }
+        let size_w = scale(96);
+        let date_w = scale(126);
+        let measured_name = if fit_name { measure_name_width() } else { None };
+        let cur_np = [
+            send(a.list, LVM_GETCOLUMNWIDTH, 0, 0) as i32,
+            send(a.list, LVM_GETCOLUMNWIDTH, 1, 0) as i32,
+        ];
+        let widths = alloc_columns(avail, cur_np, measured_name, size_w, date_w, scale(100), scale(100));
+        a.setting_cols = true;
+        for (i, w) in widths.iter().enumerate() {
+            send(a.list, LVM_SETCOLUMNWIDTH, i, *w as isize);
+        }
+        a.setting_cols = false;
+    }
+}
+
+/// 按前若干条结果文件名的像素宽度估算名称列宽（含图标和内边距），不做全表扫描。
+fn measure_name_width() -> Option<i32> {
+    let a = app();
+    if a.results.is_empty() || a.res_gen != a.engine.generation.load(SeqCst) {
+        return None;
+    }
+    unsafe {
+        let dc = GetDC(a.list);
+        if dc.is_null() {
+            return None;
+        }
+        let old = SelectObject(dc, a.font as HGDIOBJ);
+        let ix = a.engine.index.read().unwrap();
+        let mut max_w = 0;
+        let n = a.results.len().min(256);
+        for &id in &a.results[..n] {
+            if (id as usize) >= ix.len() {
+                continue;
+            }
+            let w = wide(ix.name(id));
+            let mut sz: SIZE = std::mem::zeroed();
+            if GetTextExtentPoint32W(dc, w.as_ptr(), (w.len() - 1) as i32, &mut sz) != 0 {
+                max_w = max_w.max(sz.cx);
+            }
+        }
+        drop(ix);
+        SelectObject(dc, old);
+        ReleaseDC(a.list, dc);
+        if max_w > 0 { Some(max_w + scale(30)) } else { None }
     }
 }
 
@@ -1195,6 +1306,9 @@ fn on_result() {
                     reset_list(a.list, n);
                     if n > 0 {
                         send(a.list, LVM_ENSUREVISIBLE, 0, 0);
+                    }
+                    if a.cols_auto {
+                        fit_columns(true);
                     }
                 }
                 InvalidateRect(a.list, null(), 0);
@@ -1943,6 +2057,17 @@ fn list_custom_draw(draw: &mut NMLVCUSTOMDRAW) -> LRESULT {
 fn on_notify(h: &NMHDR, lp: LPARAM) -> LRESULT {
     let a = app();
     if h.hwndFrom != a.list {
+        if h.code == HDN_ITEMCHANGEDW && !a.setting_cols {
+            let hdr = unsafe { send(a.list, LVM_GETHEADER, 0, 0) as HWND };
+            if h.hwndFrom == hdr {
+                unsafe {
+                    let nm = &*(lp as *const NMHEADERW);
+                    if !nm.pitem.is_null() && (*nm.pitem).mask & HDI_WIDTH != 0 {
+                        a.cols_auto = false;
+                    }
+                }
+            }
+        }
         return 0;
     }
     unsafe {

@@ -421,6 +421,26 @@ fn main_window_initial_center_matches_work_area() {
 }
 
 #[test]
+fn column_auto_fit_fills_width_and_keeps_fixed_columns_visible() {
+    // 默认场景：1100 窗口开 360 预览，列表约 717 宽，四列之和必须恰好等于可视宽。
+    let avail = 717;
+    let w = alloc_columns(avail, [260, 340], Some(210), 96, 126, 100, 100);
+    assert_eq!(w.iter().sum::<i32>(), avail);
+    assert_eq!(&w[2..], &[96, 126]);
+    assert!(w[0] >= 100 && w[1] >= 100);
+    assert_eq!(w[0] + w[1] + w[2], 591, "大小列必须在可视区内完整出现");
+
+    for avail in [0, 50, 150, 350, 450, 717, 1100, 2400] {
+        for measured in [None, Some(40), Some(900), Some(3000)] {
+            let cur = [260, 340];
+            let w = alloc_columns(avail, cur, measured, 96, 126, 100, 100);
+            assert_eq!(w.iter().sum::<i32>(), avail, "avail={avail} widths={w:?}");
+            assert!(w.iter().all(|&x| x >= 0));
+        }
+    }
+}
+
+#[test]
 fn saved_window_rect_visibility_check() {
     unsafe {
         let mon = MonitorFromWindow(null_mut(), MONITOR_DEFAULTTOPRIMARY);
