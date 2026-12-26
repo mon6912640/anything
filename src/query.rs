@@ -413,139 +413,111 @@ pub fn glob_match(p: &[u8], s: &[u8]) -> bool {
     pi == p.len()
 }
 
-/// 单次搜索内共享的目录折叠路径扁平表：所有目录路径拼进一块 arena，按条目 ID 存 (起点, 长度)。
-/// 生命周期仅限一次 search 调用，查完即弃，不存在跨查询缓存失效问题。
-#[derive(Default)]
-struct DirPaths {
+/// 单次搜索内每个工作线程独享的惰性目录路径缓存：只给实际访问到的父项拼一次折叠路径并记忆化，
+/// 避免每次路径查询都为全表几十万目录预建路径表。生命周期仅限一次 search 调用，查完即弃，不跨查询缓存。
+/// new() 零堆分配；没有路径词命中时不会触发 keys/arena 分配。
+struct PathCache {
+    keys: Vec<u32>,  // 开放寻址表键（目录/父项 ID），u32::MAX 表示空槽
+    vals: Vec<u64>,  // 对应 arena 区间：(start << 32) | len
+    used: usize,
     arena: Vec<u8>,
-    starts: Vec<u32>,  // 按 dirs 升序的段起止偏移，长度 m+1
-    slot_of: Vec<u32>, // 条目 ID -> dirs 下标，u32::MAX 表示非目录
-}
-
-impl DirPaths {
-    #[inline(never)]
-    fn build(ix: &Index) -> DirPaths {
-        let n = ix.len();
-        if n == 0 {
-            return DirPaths::default();
-        }
-        let mut dirs: Vec<u32> = (0..n as u32).into_par_iter().filter(|&i| ix.flags[i as usize] & F_DIR != 0).collect();
-        dirs.par_sort_unstable();
-        let m = dirs.len();
-        if m == 0 {
-            return DirPaths { arena: Vec::new(), starts: vec![0], slot_of: Vec::new() };
-        }
-        const DCH: usize = 2048;
-        struct Part {
-            arena: Vec<u8>,
-            lens: Vec<u32>,
-        }
-        let parts: Vec<Part> = (0..m.div_ceil(DCH))
-            .into_par_iter()
-            .map(|c| {
-                let a = c * DCH;
-                let b = (a + DCH).min(m);
-                let mut arena = Vec::with_capacity((b - a) * 48);
-                let mut lens = Vec::with_capacity(b - a);
-                let mut chain = Vec::new();
-                for &d in &dirs[a..b] {
-                    chain.clear();
-                    let mut x = d;
-                    while x != NONE && chain.len() < 4096 {
-                        chain.push(x);
-                        x = ix.parent[x as usize];
-                    }
-                    let start = arena.len();
-                    for &node in chain.iter().rev() {
-                        if arena.len() > start {
-                            arena.push(b'\\');
-                        }
-                        arena.extend_from_slice(ix.folded_name(node));
-                    }
-                    lens.push((arena.len() - start) as u32);
-                }
-                Part { arena, lens }
-            })
-            .collect();
-
-        let total: usize = parts.iter().map(|p| p.arena.len()).sum();
-        let mut arena = Vec::with_capacity(total);
-        let mut starts = Vec::with_capacity(m + 1);
-        let mut slot_of = vec![u32::MAX; n];
-        let mut pos = 0usize;
-        starts.push(0u32);
-        for part in &parts {
-            arena.extend_from_slice(&part.arena);
-            for &len in &part.lens {
-                let last = *starts.last().unwrap();
-                starts.push(last + len);
-                slot_of[dirs[pos] as usize] = pos as u32;
-                pos += 1;
-            }
-        }
-        drop(parts);
-        DirPaths { arena, starts, slot_of }
-    }
-
-    #[inline]
-    fn get(&self, d: u32) -> Option<&[u8]> {
-        let slot = *self.slot_of.get(d as usize)?;
-        if slot == u32::MAX {
-            return None;
-        }
-        let s = slot as usize;
-        let span = self.starts.get(s..s.checked_add(2)?)?;
-        self.arena.get(span[0] as usize..span[1] as usize)
-    }
-}
-
-/// 拼完整路径用的临时缓冲：引用共享目录表，目录路径直接切片 arena，非目录父项走 chain 兜底拼接。
-struct PathCache<'a> {
-    paths: &'a DirPaths,
     chain: Vec<u32>,
     buf: Vec<u8>,
 }
 
-impl<'a> PathCache<'a> {
-    fn new(paths: &'a DirPaths) -> PathCache<'a> {
-        PathCache { paths, chain: Vec::new(), buf: Vec::new() }
+impl PathCache {
+    fn new() -> PathCache {
+        PathCache { keys: Vec::new(), vals: Vec::new(), used: 0, arena: Vec::new(), chain: Vec::new(), buf: Vec::new() }
     }
 
-    fn full(&mut self, ix: &Index, id: u32) -> &[u8] {
-        let paths = self.paths;
-        let p = ix.parent[id as usize];
-        self.buf.clear();
-        if p == NONE {
-            self.buf.extend_from_slice(ix.folded_name(id));
-            self.buf.push(b'\\');
-        } else if let Some(d) = paths.get(p) {
-            self.buf.extend_from_slice(d);
-            self.buf.push(b'\\');
-            self.buf.extend_from_slice(ix.folded_name(id));
-        } else {
-            self.full_fallback(ix, p, id);
+    #[inline]
+    fn hash_slot(k: u32, mask: usize) -> usize {
+        (k.wrapping_mul(0x9E37_79B1) & mask as u32) as usize
+    }
+
+    fn grow(&mut self) {
+        let cap = self.keys.len().max(512) * 2;
+        let mask = cap - 1;
+        let mut nk = vec![u32::MAX; cap];
+        let mut nv = vec![0u64; cap];
+        for i in 0..self.keys.len() {
+            let k = self.keys[i];
+            if k != u32::MAX {
+                let mut h = Self::hash_slot(k, mask);
+                while nk[h] != u32::MAX {
+                    h = (h + 1) & mask;
+                }
+                nk[h] = k;
+                nv[h] = self.vals[i];
+            }
         }
-        &self.buf
+        self.keys = nk;
+        self.vals = nv;
     }
 
-    /// 非目录父项的兜底拼接（正常目录不会走到）：标冷且禁内联，避免撑大 full→term_match→test 热内联链。
     #[cold]
     #[inline(never)]
-    fn full_fallback(&mut self, ix: &Index, p: u32, id: u32) {
+    fn build_parent_span(&mut self, ix: &Index, p: u32, slot: usize) -> (usize, usize) {
         self.chain.clear();
         let mut x = p;
         while x != NONE && self.chain.len() < 4096 {
             self.chain.push(x);
             x = ix.parent[x as usize];
         }
+        let start = self.arena.len();
         for i in (0..self.chain.len()).rev() {
-            if !self.buf.is_empty() {
-                self.buf.push(b'\\');
+            if self.arena.len() > start {
+                self.arena.push(b'\\');
             }
-            self.buf.extend_from_slice(ix.folded_name(self.chain[i]));
+            self.arena.extend_from_slice(ix.folded_name(self.chain[i]));
         }
-        self.buf.push(b'\\');
-        self.buf.extend_from_slice(ix.folded_name(id));
+        let len = self.arena.len() - start;
+        self.keys[slot] = p;
+        self.vals[slot] = ((start as u64) << 32) | len as u64;
+        self.used += 1;
+        (start, len)
+    }
+
+    fn parent_span(&mut self, ix: &Index, p: u32) -> (usize, usize) {
+        loop {
+            if self.keys.is_empty() {
+                self.grow();
+            }
+            let cap = self.keys.len();
+            let mask = cap - 1;
+            if (self.used + 1) * 10 >= cap * 7 {
+                self.grow();
+                continue;
+            }
+            let mut h = Self::hash_slot(p, mask);
+            loop {
+                let k = self.keys[h];
+                if k == u32::MAX {
+                    return self.build_parent_span(ix, p, h);
+                }
+                if k == p {
+                    let v = self.vals[h];
+                    return ((v >> 32) as usize, (v & 0xFFFF_FFFF) as usize);
+                }
+                h = (h + 1) & mask;
+            }
+        }
+    }
+
+    /// 折叠完整路径：根项（parent == NONE）为 name + '\'，其余为父项折叠路径 + '\' + name（含非目录父项）。
+    fn full(&mut self, ix: &Index, id: u32) -> &[u8] {
+        let p = ix.parent[id as usize];
+        self.buf.clear();
+        if p == NONE {
+            self.buf.extend_from_slice(ix.folded_name(id));
+            self.buf.push(b'\\');
+        } else {
+            let (s, l) = self.parent_span(ix, p);
+            self.buf.extend_from_slice(&self.arena[s..s + l]);
+            self.buf.push(b'\\');
+            self.buf.extend_from_slice(ix.folded_name(id));
+        }
+        &self.buf
     }
 }
 
@@ -805,8 +777,6 @@ pub fn search(ix: &Index, q: &Query, cancel: &(dyn Fn() -> bool + Sync)) -> Opti
     }
 
     let driver = pick_driver(q);
-    let has_path = q.terms.iter().any(|t| t.path);
-    let paths = if has_path { DirPaths::build(ix) } else { DirPaths::default() };
     if cancel() {
         return None;
     }
@@ -823,12 +793,11 @@ pub fn search(ix: &Index, q: &Query, cancel: &(dyn Fn() -> bool + Sync)) -> Opti
             }
             cands
                 .par_chunks(FCH)
-                .map(|chunk| {
-                    let mut pc = PathCache::new(&paths);
+                .map_init(PathCache::new, |pc, chunk| {
                     if cancel() {
                         return Vec::new();
                     }
-                    chunk.iter().copied().filter(|&id| test_cand(ix, q, id, k, &mut pc)).collect::<Vec<u32>>()
+                    chunk.iter().copied().filter(|&id| test_cand(ix, q, id, k, pc)).collect::<Vec<u32>>()
                 })
                 .flatten_iter()
                 .collect()
@@ -856,29 +825,28 @@ pub fn search(ix: &Index, q: &Query, cancel: &(dyn Fn() -> bool + Sync)) -> Opti
             // 片段命中只保证候选可能匹配（不能 skip 掉驱动词本身），统一完整过滤
             cands
                 .par_chunks(FCH)
-                .map(|chunk| {
-                    let mut pc = PathCache::new(&paths);
+                .map_init(PathCache::new, |pc, chunk| {
                     if cancel() {
                         return Vec::new();
                     }
-                    chunk.iter().copied().filter(|&id| test_cand(ix, q, id, usize::MAX, &mut pc)).collect::<Vec<u32>>()
+                    chunk.iter().copied().filter(|&id| test_cand(ix, q, id, usize::MAX, pc)).collect::<Vec<u32>>()
                 })
                 .flatten_iter()
                 .collect()
         }
         None => {
-            // 没有可用的驱动词：全表过滤。路径条件直接查上面建好的共享 DirPaths 表
+            // 没有可用的驱动词：全表过滤。路径条件由每线程惰性 PathCache 按需拼接并缓存目录路径
+            let has_path = q.terms.iter().any(|t| t.path);
             let ch = if has_path { (n / rayon::current_num_threads().max(1)).max(FCH) } else { FCH * 4 };
             (0..n.div_ceil(ch.max(1)))
                 .into_par_iter()
-                .map(|c| {
-                    let mut pc = PathCache::new(&paths);
+                .map_init(PathCache::new, |pc, c| {
                     if cancel() {
                         return Vec::new();
                     }
                     let a = c * ch;
                     let b = (a + ch).min(n);
-                    (a as u32..b as u32).filter(|&id| test(ix, q, id, usize::MAX, &mut pc)).collect::<Vec<u32>>()
+                    (a as u32..b as u32).filter(|&id| test(ix, q, id, usize::MAX, pc)).collect::<Vec<u32>>()
                 })
                 .flatten_iter()
                 .collect()
@@ -1114,6 +1082,183 @@ pub fn sort(ix: &Index, ids: &mut Vec<u32>, col: SortCol, desc: bool) {
     }
 }
 
+#[inline]
+fn sift_down_u64(h: &mut [u64], mut i: usize) {
+    let n = h.len();
+    loop {
+        let l = i * 2 + 1;
+        if l >= n {
+            break;
+        }
+        let r = l + 1;
+        let mut c = l;
+        if r < n && h[r] > h[l] {
+            c = r;
+        }
+        if h[i] >= h[c] {
+            break;
+        }
+        h.swap(i, c);
+        i = c;
+    }
+}
+
+fn chunk_topk_u64<F: Fn(u32) -> u64>(ids: &[u32], k: usize, key: &F) -> Vec<u64> {
+    if ids.len() <= k {
+        return ids.iter().map(|&id| key(id)).collect();
+    }
+    let mut h: Vec<u64> = Vec::with_capacity(k);
+    for &id in ids {
+        let v = key(id);
+        if h.len() < k {
+            h.push(v);
+            if h.len() == k {
+                for i in (0..k / 2).rev() {
+                    sift_down_u64(&mut h, i);
+                }
+            }
+        } else if v < h[0] {
+            h[0] = v;
+            sift_down_u64(&mut h, 0);
+        }
+    }
+    h
+}
+
+fn par_topk_u64<F, B>(ids: &mut [u32], m: usize, key: F, back: B)
+where
+    F: Fn(u32) -> u64 + Sync,
+    B: Fn(u64) -> u32,
+{
+    let chunk_sz = (1usize << 16).max(m.saturating_mul(64));
+    let mut all: Vec<u64> = ids.par_chunks(chunk_sz).map(|ch| chunk_topk_u64(ch, m, &key)).flatten_iter().collect();
+    if all.len() > m {
+        all.select_nth_unstable(m);
+        all.truncate(m);
+    }
+    all.sort_unstable();
+    for (dst, v) in ids[..m].iter_mut().zip(all.iter()) {
+        *dst = back(*v);
+    }
+}
+
+#[inline]
+fn sift_down_cmp<C: Fn(u32, u32) -> std::cmp::Ordering>(h: &mut [u32], mut i: usize, cmp: &C) {
+    let n = h.len();
+    loop {
+        let l = i * 2 + 1;
+        if l >= n {
+            break;
+        }
+        let r = l + 1;
+        let mut c = l;
+        if r < n && cmp(h[r], h[l]) == std::cmp::Ordering::Greater {
+            c = r;
+        }
+        if cmp(h[i], h[c]) != std::cmp::Ordering::Less {
+            break;
+        }
+        h.swap(i, c);
+        i = c;
+    }
+}
+
+fn chunk_topk_cmp<C: Fn(u32, u32) -> std::cmp::Ordering>(ids: &[u32], k: usize, cmp: &C) -> Vec<u32> {
+    if ids.len() <= k {
+        return ids.to_vec();
+    }
+    let mut h: Vec<u32> = Vec::with_capacity(k);
+    for &id in ids {
+        if h.len() < k {
+            h.push(id);
+            if h.len() == k {
+                for i in (0..k / 2).rev() {
+                    sift_down_cmp(&mut h, i, cmp);
+                }
+            }
+        } else if cmp(id, h[0]) == std::cmp::Ordering::Less {
+            h[0] = id;
+            sift_down_cmp(&mut h, 0, cmp);
+        }
+    }
+    h
+}
+
+fn par_topk_cmp<C: Fn(u32, u32) -> std::cmp::Ordering + Sync>(ids: &mut [u32], m: usize, cmp: C) {
+    let chunk_sz = (1usize << 16).max(m.saturating_mul(64));
+    let mut all: Vec<u32> = ids.par_chunks(chunk_sz).map(|ch| chunk_topk_cmp(ch, m, &cmp)).flatten_iter().collect();
+    if all.len() > m {
+        all.select_nth_unstable_by(m, |a, b| cmp(*a, *b));
+        all.truncate(m);
+    }
+    all.sort_unstable_by(|a, b| cmp(*a, *b));
+    ids[..m].copy_from_slice(&all[..m]);
+}
+
+/// 只排前 k 个前缀的部分排序：ids.len() 保持不变（精确总数），ids[..min(k, len)] 与 sort 结果逐元素相同。
+/// 小窗口阈值内直接部分选择（走到 match 时必有 m == k < ids.len()）；超过阈值或 Path 有未排名/脏位项时回退完整 sort。
+pub fn sort_top_k(ix: &Index, ids: &mut Vec<u32>, col: SortCol, desc: bool, k: usize) {
+    if k == 0 {
+        return;
+    }
+    let m = k.min(ids.len());
+    const TOP_K_MAX: usize = 1024;
+    if k > m || k > TOP_K_MAX || k.saturating_mul(32) > ids.len() || col == SortCol::None {
+        sort(ix, ids, col, desc);
+        return;
+    }
+
+    match col {
+        SortCol::Name => {
+            let rank = &ix.rank_name;
+            let ranked = rank.len();
+            let has_unranked = ranked < ix.len() && ids.iter().any(|&id| (id as usize) >= ranked);
+            if !has_unranked {
+                if !desc {
+                    par_topk_u64(ids, m, |id| ((rank[id as usize] as u64) << 32) | id as u64, |x| x as u32);
+                } else {
+                    par_topk_u64(ids, m, |id| !(((rank[id as usize] as u64) << 32) | id as u64), |x| (!x) as u32);
+                }
+            } else {
+                // sort_partial 的名称序严格为 (folded_name, id)；desc 的整体 reverse 等价于反向严格全序排序
+                if !desc {
+                    par_topk_cmp(ids, m, |a: u32, b: u32| ix.folded_name(a).cmp(ix.folded_name(b)).then(a.cmp(&b)));
+                } else {
+                    par_topk_cmp(ids, m, |a: u32, b: u32| ix.folded_name(b).cmp(ix.folded_name(a)).then(b.cmp(&a)));
+                }
+            }
+        }
+        SortCol::Path => {
+            let rank = &ix.rank_path;
+            let ranked = rank.len();
+            let has_unranked = ranked < ix.len() && ids.iter().any(|&id| (id as usize) >= ranked);
+            let has_dirty = ix.path_dirty_count() > 0 && ids.iter().any(|&id| ix.is_path_dirty(id));
+            if has_unranked || has_dirty {
+                sort(ix, ids, col, desc);
+                return;
+            }
+            if !desc {
+                par_topk_u64(ids, m, |id| ((rank[id as usize] as u64) << 32) | id as u64, |x| x as u32);
+            } else {
+                par_topk_u64(ids, m, |id| !(((rank[id as usize] as u64) << 32) | id as u64), |x| (!x) as u32);
+            }
+        }
+        SortCol::Size | SortCol::Date => {
+            let src = if col == SortCol::Size { &ix.size } else { &ix.mtime };
+            if !desc {
+                let cmp = |&a: &u32, &b: &u32| src[a as usize].cmp(&src[b as usize]).then(a.cmp(&b));
+                ids.select_nth_unstable_by(m, cmp);
+                ids[..m].sort_unstable_by(cmp);
+            } else {
+                let cmp = |&a: &u32, &b: &u32| src[b as usize].cmp(&src[a as usize]).then(b.cmp(&a));
+                ids.select_nth_unstable_by(m, cmp);
+                ids[..m].sort_unstable_by(cmp);
+            }
+        }
+        SortCol::None => unreachable!(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1243,12 +1388,11 @@ mod tests {
             "dm:<2020-01-01 dm:week", "a b", "!a", "!tmp a", "dir00\\ file", "path:dir", "*.txt", "a?c", "xmwj",
             "size:1..50 dm:today", "file: folder:", "regex:^file", "!a|b",
         ];
-        let paths = DirPaths::build(&ix);
         for text in texts {
             for pinyin in [false, true] {
                 let q = Query::parse(text, pinyin).unwrap();
-                let mut pc1 = PathCache::new(&paths);
-                let mut pc2 = PathCache::new(&paths);
+                let mut pc1 = PathCache::new();
+                let mut pc2 = PathCache::new();
                 for id in 0..ix.len() as u32 {
                     for skip in std::iter::once(usize::MAX).chain((0..q.terms.len()).map(|k| k as usize)) {
                         assert_eq!(
@@ -1307,8 +1451,7 @@ mod tests {
         ix.mark_deleted(del_id);
 
         let scalar_ref = |q: &Query| -> Vec<u32> {
-            let paths = DirPaths::build(&ix);
-            let mut pc = PathCache::new(&paths);
+            let mut pc = PathCache::new();
             (0..ix.len() as u32).filter(|&id| test(&ix, q, id, usize::MAX, &mut pc)).collect()
         };
 
@@ -1355,7 +1498,7 @@ mod tests {
     }
 
     #[test]
-    fn dir_paths_full_matches_legacy_string_builder_for_every_entry() {
+    fn path_cache_full_matches_legacy_string_builder_for_every_entry() {
         fn legacy_dir_path(ix: &Index, d: u32, dirs: &mut std::collections::HashMap<u32, Vec<u8>>) -> Vec<u8> {
             if !dirs.contains_key(&d) {
                 let mut chain = Vec::new();
@@ -1404,17 +1547,193 @@ mod tests {
         ix.push("e2", b"e2", None, e1, 0, 6, 6);
         ix.mark_deleted(d1);
 
-        let paths = DirPaths::build(&ix);
-        let mut pc = PathCache::new(&paths);
+        let mut pc = PathCache::new();
         let mut dirs = std::collections::HashMap::new();
         for id in 0..ix.len() as u32 {
             assert_eq!(pc.full(&ix, id).to_vec(), legacy_full(&ix, id, &mut dirs), "full 字节不等 id={id}");
         }
-        let empty_paths = DirPaths::default();
-        let mut pc_empty = PathCache::new(&empty_paths);
         for id in 0..ix.len() as u32 {
-            assert_eq!(pc_empty.full(&ix, id).to_vec(), legacy_full(&ix, id, &mut dirs), "兜底 full 字节不等 id={id}");
+            let mut pc_cold = PathCache::new();
+            assert_eq!(pc_cold.full(&ix, id).to_vec(), legacy_full(&ix, id, &mut dirs), "冷缓存 full 字节不等 id={id}");
         }
+    }
+
+    #[test]
+    fn path_cache_grows_rehashes_and_handles_deep_or_nondir_parents() {
+        fn ref_parent(ix: &Index, p: u32) -> Vec<u8> {
+            let mut chain = Vec::new();
+            let mut x = p;
+            while x != NONE && chain.len() < 4096 {
+                chain.push(x);
+                x = ix.parent[x as usize];
+            }
+            let mut out = Vec::new();
+            for &node in chain.iter().rev() {
+                if !out.is_empty() {
+                    out.push(b'\\');
+                }
+                out.extend_from_slice(ix.folded_name(node));
+            }
+            out
+        }
+        fn ref_full(ix: &Index, id: u32) -> Vec<u8> {
+            let p = ix.parent[id as usize];
+            if p == NONE {
+                let mut v = ix.folded_name(id).to_vec();
+                v.push(b'\\');
+                return v;
+            }
+            let mut v = ref_parent(ix, p);
+            v.push(b'\\');
+            v.extend_from_slice(ix.folded_name(id));
+            v
+        }
+
+        let mut ix = Index::new();
+        let r = ix.push("C:", b"c:", None, NONE, F_DIR, 0, 0);
+        let mut parent_pool = vec![r];
+        let mut sample_children = Vec::new();
+        for d in 0..20_000u32 {
+            let name = format!("目录{d}");
+            let p = parent_pool[(d as usize * 7919) % parent_pool.len()];
+            let is_dir = d % 5 != 4; // 故意混入非目录父项，覆盖统一 parent_span 分支
+            let fl = if is_dir { F_DIR } else { 0 };
+            let pd = ix.push_nomap(&name, &fold(&name), None, p, fl, 0, 0);
+            parent_pool.push(pd);
+            for c in 0..3 {
+                let cn = format!("f{d}_{c}.txt");
+                let cid = ix.push_nomap(&cn, &fold(&cn), None, pd, 0, 1, 1);
+                if c == 0 {
+                    sample_children.push(cid);
+                }
+            }
+        }
+        // 超深链（> 4096 层）验证与预建表一致的截断行为
+        let mut cur = r;
+        let mut deep = Vec::new();
+        for d in 0..4200u32 {
+            let name = format!("d{d}");
+            cur = ix.push_nomap(&name, &fold(&name), None, cur, F_DIR, 0, 0);
+            if d % 25 == 0 || d > 4180 {
+                deep.push(cur);
+            }
+        }
+        let top_root = ix.push_nomap("rootless.txt", b"rootless.txt", None, NONE, 0, 1, 1);
+        sample_children.push(top_root);
+        for d in deep {
+            let cn = format!("leaf{d}.rs");
+            sample_children.push(ix.push_nomap(&cn, &fold(&cn), None, d, 0, 1, 1));
+        }
+
+        // 伪随机顺序访问所有子项，迫使哈希表多次 grow 并重哈希早期条目，同时验证早期槽位重哈希后仍命中正确区间
+        let mut order = sample_children.clone();
+        let mut seed = 12345u64;
+        for i in (1..order.len()).rev() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let j = (seed >> 33) as usize % (i + 1);
+            order.swap(i, j);
+        }
+        let mut pc = PathCache::new();
+        for &id in &order {
+            assert_eq!(pc.full(&ix, id), ref_full(&ix, id).as_slice(), "路径缓存字节不等 id={id}");
+        }
+        // 二次遍历全部走缓存命中分支
+        for &id in &sample_children {
+            assert_eq!(pc.full(&ix, id), ref_full(&ix, id).as_slice(), "二次命中字节不等 id={id}");
+        }
+    }
+
+    #[test]
+    fn sort_top_k_matches_full_sort_across_states_columns_and_windows() {
+        let mut ix = Index::new();
+        let root = ix.push("C:", b"c:", None, NONE, F_DIR, 0, 0);
+        let mut dirs = Vec::new();
+        for d in 0..300u32 {
+            let name = format!("dir{d}");
+            dirs.push(ix.push_nomap(&name, &fold(&name), None, root, F_DIR, 0, 0));
+        }
+        let pool = ["alpha", "Alpha", "ALPHA", "a-b", "a.b", "readme", "README", "项目", "项目文件", "0", "zzz", "a"];
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rnd = |n: usize| -> usize {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as usize) % n
+        };
+        for i in 0..36_000u32 {
+            let base = pool[rnd(pool.len())];
+            let name = if i % 3 == 0 { base.to_string() } else { format!("{base}{}", i % 29) };
+            let f = fold(&name);
+            let p = dirs[rnd(dirs.len())];
+            let fl = if i % 9 == 0 { F_DIR } else { 0 };
+            let sz = [0u64, 0, 0, 1, 5, 5, 20][rnd(7)];
+            let mt = [100u64, 100, 200][rnd(3)];
+            ix.push_nomap(&name, &f, None, p, fl, sz, mt);
+        }
+        let (rn, rp) = ix.compute_ranks();
+        ix.set_ranks(rn, rp);
+
+        let ks = [0usize, 1, 2, 20, 150, 200, 1023, 1024, 1025, 4096, usize::MAX];
+        let cols = [SortCol::Name, SortCol::Path, SortCol::Size, SortCol::Date, SortCol::None];
+        let mut seed2 = 999u64;
+        let mut next_rnd = |n: usize| -> usize {
+            seed2 = seed2.wrapping_mul(6364136223846793005).wrapping_add(11);
+            ((seed2 >> 33) as usize) % n
+        };
+
+        let mut check = |ix: &Index, state: &str| {
+            let alive_ids: Vec<u32> = (0..ix.len() as u32).filter(|&i| !ix.is_deleted(i)).collect();
+            let mut shuffled = alive_ids.clone();
+            for i in (1..shuffled.len()).rev() {
+                let j = next_rnd(i + 1);
+                shuffled.swap(i, j);
+            }
+            let sub5000: Vec<u32> = shuffled.iter().copied().take(5000).collect();
+            let q_alpha = Query::parse("alpha", false).unwrap();
+            let q_readme = Query::parse("readme", false).unwrap();
+            let q_path = Query::parse("path:a", false).unwrap();
+            let tiny17 = shuffled.iter().copied().take(17).collect();
+            let variants = vec![
+                ("rev", alive_ids.iter().rev().copied().collect::<Vec<_>>()),
+                ("shuffled", shuffled),
+                ("sub5000", sub5000),
+                ("search_alpha", search(ix, &q_alpha, &|| false).unwrap()),
+                ("search_readme", search(ix, &q_readme, &|| false).unwrap()),
+                ("search_path", search(ix, &q_path, &|| false).unwrap()),
+                ("tiny17", tiny17),
+                ("empty", Vec::new()),
+            ];
+            for (vname, v) in variants {
+                for col in cols {
+                    for desc in [false, true] {
+                        let mut expected = v.clone();
+                        sort(ix, &mut expected, col, desc);
+                        for &k in &ks {
+                            let mut got = v.clone();
+                            sort_top_k(ix, &mut got, col, desc, k);
+                            assert_eq!(got.len(), expected.len(), "len 改变 {state} {vname} {col:?} desc={desc} k={k}");
+                            let m = k.min(got.len());
+                            assert_eq!(&got[..m], &expected[..m], "前缀不等 {state} {vname} {col:?} desc={desc} k={k}");
+                        }
+                    }
+                }
+            }
+        };
+
+        check(&ix, "clean");
+
+        // 未排名新增项：高 ID 超出 rank_name 长度，含与查询匹配的同名前缀
+        for i in 0..3_000u32 {
+            let name = if i % 2 == 0 { format!("alpha_{i}") } else { format!("readme_{i}") };
+            let p = dirs[(i as usize) % dirs.len()];
+            ix.push(&name, &fold(&name), None, p, 0, (i % 5) as u64, 100 + (i % 2) as u64);
+        }
+        assert!(ix.rank_name.len() < ix.len());
+        check(&ix, "unranked");
+
+        // 目录改名移动产生 path_dirty：覆盖 Path 脏位回退分支
+        let new_dir = ix.push("moved_target", b"moved_target", None, root, F_DIR, 0, 0);
+        ix.repoint_children(dirs[0], new_dir);
+        assert!(ix.path_dirty_count() > 0);
+        check(&ix, "path_dirty");
     }
 
     #[test]

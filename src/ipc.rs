@@ -227,7 +227,9 @@ fn handle_client(engine: &Arc<Engine>, pipe: Pipe) -> io::Result<()> {
         }
         _ => match {
             let (col, desc) = search_order(&req);
-            engine.search(&req.q, col, desc, &|| false)
+            let k = if req.max == 0 { 0 } else { req.offset.saturating_add(req.max) };
+            // 只排前 k 个前缀（ids.len() 仍是精确总数），下方循环只会读取 < end <= min(k, len) 的元素
+            engine.search_top_k(&req.q, col, desc, k, &|| false)
         } {
             Ok(Some(h)) => {
                 writeln!(w, "OK\t{}\t{:.1}", h.ids.len(), h.millis)?;
@@ -332,5 +334,68 @@ mod tests {
         write_records(&mut buf, &eng.index.read().unwrap(), &counted.ids, req.offset, req.max).unwrap();
         assert!(buf.is_empty(), "max=0 不应写任何结果行");
         assert_eq!(counted.ids.len(), 3, "offset/max 不能影响总数");
+    }
+
+    #[test]
+    fn search_top_k_page_bytes_match_full_sorted_search() {
+        use crate::query::SortCol as SC;
+        let eng = Engine::new(Config::default());
+        {
+            let mut ix = eng.index.write().unwrap();
+            let root = ix.push("C:", b"c:", None, NONE, crate::index::F_DIR, 0, 1);
+            let mut dirs = vec![root];
+            for d in 0..40usize {
+                let name = format!("dir{d}");
+                let p = dirs[d % dirs.len()];
+                dirs.push(ix.push(&name, &fold(&name), None, p, crate::index::F_DIR, 0, 1));
+            }
+            for i in 0..4500usize {
+                let name = format!("{}{}.txt", ["readme", "file", "a", "ReadMe"][i % 4], i % 97);
+                let p = dirs[(i * 37) % dirs.len()];
+                ix.push(&name, &fold(&name), None, p, if i % 17 == 0 { crate::index::F_DIR } else { 0 }, (i % 7) as u64 * 10, 1000 + (i % 5) as u64);
+            }
+            let (rn, rp) = ix.compute_ranks();
+            ix.set_ranks(rn, rp);
+        }
+        let cols = [SC::Name, SC::Path, SC::Size, SC::Date, SC::None];
+        let windows = [
+            (0usize, 0usize), (3, 0), (0, 20), (1, 20), (990, 34), (1000, 24), (1000, 25),
+            (37, 50), (100000, 20), (0, usize::MAX), (15, usize::MAX), (usize::MAX - 10, 50),
+        ];
+        for unranked in [false, true] {
+            if unranked {
+                let mut ix = eng.index.write().unwrap();
+                let root = ix.lookup(NONE, b"c:").unwrap();
+                for i in 0..300 {
+                    let name = format!("readme_new_{i}.txt");
+                    ix.push(&name, &fold(&name), None, root, 0, (i % 3) as u64, 100);
+                }
+            }
+            for q in ["readme", "a", "path:dir *.txt", r"under:C:\dir0"] {
+                for col in cols {
+                    for desc in [false, true] {
+                        let full = eng.search(q, col, desc, &|| false).unwrap().unwrap();
+                        for (offset, max) in windows {
+                            let k = if max == 0 { 0 } else { offset.saturating_add(max) };
+                            let part = eng.search_top_k(q, col, desc, k, &|| false).unwrap().unwrap();
+                            assert_eq!(part.ids.len(), full.ids.len(), "total mismatch q={q} col={col:?}");
+                            let mut expected_buf = Vec::new();
+                            let ix = eng.index.read().unwrap();
+                            write_records(&mut expected_buf, &ix, &full.ids, offset, max).unwrap();
+                            // 与 handle_client 相同的分块写循环，只读取前缀有效区间
+                            let end = offset.saturating_add(max).min(part.ids.len());
+                            let mut pos = offset.min(end);
+                            let mut got_buf = Vec::new();
+                            while pos < end {
+                                let stop = (pos + 20_000).min(end);
+                                write_records(&mut got_buf, &ix, &part.ids[pos..stop], 0, usize::MAX).unwrap();
+                                pos = stop;
+                            }
+                            assert_eq!(got_buf, expected_buf, "page bytes mismatch q={q} col={col:?} desc={desc} offset={offset} max={max} unranked={unranked}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

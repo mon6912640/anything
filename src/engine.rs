@@ -519,6 +519,23 @@ impl Engine {
         query::sort(&ix, &mut ids, col, desc);
         Ok(Some(Hits { ids, generation, millis: t.elapsed().as_secs_f64() * 1000.0 }))
     }
+
+    /// 分页专用：只保证 ids[..min(k, ids.len())] 与完整排序后的前缀逐元素相同，ids.len() 仍是精确命中总数。
+    /// k == 0 时不排序（调用方不会读任何元素，只要总数）。界面列表滚动需要完整有序结果，仍用 search。
+    pub fn search_top_k(&self, text: &str, col: SortCol, desc: bool, k: usize, cancel: &(dyn Fn() -> bool + Sync)) -> Result<Option<Hits>, String> {
+        let q = Query::parse(text, self.cfg().pinyin)?;
+        let t = Instant::now();
+        let ix = self.index.read().unwrap();
+        let generation = self.generation.load(SeqCst);
+        let Some(mut ids) = query::search(&ix, &q, cancel) else { return Ok(None) };
+        if cancel() {
+            return Ok(None);
+        }
+        if k > 0 {
+            query::sort_top_k(&ix, &mut ids, col, desc, k);
+        }
+        Ok(Some(Hits { ids, generation, millis: t.elapsed().as_secs_f64() * 1000.0 }))
+    }
 }
 
 /// 估算每个根目录在旧索引中的存活条目数和名字字节数，作为重扫预分配提示（不含已删除及未存活子项）。
