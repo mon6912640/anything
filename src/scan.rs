@@ -5,7 +5,9 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+
+use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -317,19 +319,133 @@ pub struct SubEntry {
 }
 
 pub fn scan_subtree(path: &str, cfg: &Config) -> Vec<SubEntry> {
+    scan_subtree_with_cancel(path, cfg, &|| false).unwrap_or_default()
+}
+
+/// 专用于子树扫描的受限 I/O 线程池（2～4 个低优先级线程）：不复用全局 rayon 池，
+/// 避免阻塞型目录枚举占满全局工作线程而拖慢界面搜索。
+static SUBTREE_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+
+pub(crate) fn subtree_pool() -> Option<&'static rayon::ThreadPool> {
+    SUBTREE_POOL
+        .get_or_init(|| {
+            let n = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).clamp(2, 4);
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .thread_name(|i| format!("anything-subtree-io-{i}"))
+                .start_handler(|_| unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                })
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+struct SubTreeNode {
+    direct: Vec<SubEntry>,
+    child_pos: Vec<usize>, // 子目录在 direct 中的下标（按 prepare 顺序）
+    children: Vec<SubTreeNode>, // 与 child_pos 一一对应
+}
+
+fn empty_subtree_node() -> SubTreeNode {
+    SubTreeNode { direct: Vec::new(), child_pos: Vec::new(), children: Vec::new() }
+}
+
+fn build_subtree_node(path: &str, cfg: &Config, depth: usize, cancel: &(dyn Fn() -> bool + Sync)) -> SubTreeNode {
+    if cancel() {
+        return empty_subtree_node();
+    }
+    let mut raws = Vec::new();
+    if !enum_dir(path, &mut raws) {
+        return empty_subtree_node();
+    }
+    let mut direct = Vec::new();
+    let mut child_pos = Vec::new();
+    let mut child_paths = Vec::new();
+    for mut pr in prepare(path, raws, cfg) {
+        let di = direct.len();
+        let flags = entry_flags(&pr);
+        if let Some(c) = pr.child.take() {
+            child_pos.push(di);
+            child_paths.push(c);
+        }
+        direct.push(SubEntry {
+            parent_local: NONE,
+            size: if pr.raw.is_dir() { 0 } else { pr.raw.size },
+            mtime: pr.raw.mtime,
+            name: pr.raw.name,
+            folded: pr.folded,
+            py: pr.py,
+            flags,
+        });
+    }
+    if child_paths.is_empty() {
+        return SubTreeNode { direct, child_pos: Vec::new(), children: Vec::new() };
+    }
+    let parallel = subtree_pool().is_some() && depth < 3 && child_paths.len() > 1;
+    let children: Vec<SubTreeNode> = if parallel {
+        child_paths
+            .into_par_iter()
+            .map(|cp| build_subtree_node(&cp, cfg, depth + 1, cancel))
+            .collect()
+    } else {
+        child_paths.iter().map(|cp| build_subtree_node(cp, cfg, depth + 1, cancel)).collect()
+    };
+    SubTreeNode { direct, child_pos, children }
+}
+
+fn flatten_subtree_node(node: SubTreeNode, parent_local: u32, out: &mut Vec<SubEntry>, cancel: &(dyn Fn() -> bool + Sync)) {
+    if cancel() {
+        return;
+    }
+    let base = out.len() as u32;
+    let mut child_out = Vec::with_capacity(node.child_pos.len());
+    let mut ci = 0usize;
+    for (di, mut e) in node.direct.into_iter().enumerate() {
+        if ci < node.child_pos.len() && node.child_pos[ci] == di {
+            child_out.push(base + di as u32);
+            ci += 1;
+        }
+        e.parent_local = parent_local;
+        out.push(e);
+    }
+    // 原 LIFO 栈先弹最后压入的子目录：逆序展开子树与原顺序逐字节一致
+    let mut kids: Vec<(u32, SubTreeNode)> = child_out.into_iter().zip(node.children).collect();
+    while let Some((pl, child)) = kids.pop() {
+        flatten_subtree_node(child, pl, out, cancel);
+    }
+}
+
+/// 并行扫描子树；一旦被取消返回 None（绝不返回可被误合并的半成品）
+pub fn scan_subtree_with_cancel(path: &str, cfg: &Config, cancel: &(dyn Fn() -> bool + Sync)) -> Option<Vec<SubEntry>> {
+    if cancel() {
+        return None;
+    }
+    let root = if let Some(pool) = subtree_pool() {
+        pool.install(|| build_subtree_node(path, cfg, 0, cancel))
+    } else {
+        build_subtree_node(path, cfg, 0, cancel)
+    };
+    if cancel() {
+        return None;
+    }
+    let mut out = Vec::new();
+    flatten_subtree_node(root, NONE, &mut out, cancel);
+    if cancel() { None } else { Some(out) }
+}
+
+#[cfg(test)]
+pub(crate) fn scan_subtree_seq_for_test(path: &str, cfg: &Config) -> Vec<SubEntry> {
     let mut out: Vec<SubEntry> = Vec::new();
     let mut stack: Vec<(u32, String)> = vec![(NONE, path.to_string())];
     while let Some((pl, p)) = stack.pop() {
         let mut raws = Vec::new();
-        if !enum_dir(&p, &mut raws) {
-            continue;
-        }
+        if !enum_dir(&p, &mut raws) { continue; }
         for mut pr in prepare(&p, raws, cfg) {
             let id = out.len() as u32;
             let flags = entry_flags(&pr);
-            if let Some(c) = pr.child.take() {
-                stack.push((id, c));
-            }
+            if let Some(c) = pr.child.take() { stack.push((id, c)); }
             out.push(SubEntry {
                 parent_local: pl,
                 size: if pr.raw.is_dir() { 0 } else { pr.raw.size },
@@ -377,5 +493,114 @@ mod tests {
         assert!(should_recurse(dir, 0x9000_001A), "云盘占位符");
         assert!(should_recurse(dir, 0x8000_0021), "OneDrive");
         assert!(should_recurse(FILE_ATTRIBUTE_DIRECTORY, 0), "普通目录");
+    }
+
+    fn legacy_scan_subtree_seq(path: &str, cfg: &Config) -> Vec<SubEntry> {
+        let mut out: Vec<SubEntry> = Vec::new();
+        let mut stack: Vec<(u32, String)> = vec![(NONE, path.to_string())];
+        while let Some((pl, p)) = stack.pop() {
+            let mut raws = Vec::new();
+            if !enum_dir(&p, &mut raws) { continue; }
+            for mut pr in prepare(&p, raws, cfg) {
+                let id = out.len() as u32;
+                let flags = entry_flags(&pr);
+                if let Some(c) = pr.child.take() { stack.push((id, c)); }
+                out.push(SubEntry {
+                    parent_local: pl,
+                    size: if pr.raw.is_dir() { 0 } else { pr.raw.size },
+                    mtime: pr.raw.mtime,
+                    name: pr.raw.name,
+                    folded: pr.folded,
+                    py: pr.py,
+                    flags,
+                });
+            }
+        }
+        out
+    }
+
+    fn assert_same_structure_across_scans(a: &[SubEntry], b: &[SubEntry]) {
+        assert_eq!(a.len(), b.len(), "子树条目数不一致");
+        for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(x.parent_local, y.parent_local, "第 {i} 项 parent_local 不一致");
+            assert_eq!(x.name, y.name, "第 {i} 项 name 不一致");
+            assert_eq!(x.folded, y.folded, "第 {i} 项 folded 不一致");
+            assert_eq!(x.py, y.py, "第 {i} 项 py 不一致");
+            assert_eq!(x.flags, y.flags, "第 {i} 项 flags 不一致");
+            assert_eq!(x.size, y.size, "第 {i} 项 size 不一致");
+            if x.flags & F_DIR == 0 {
+                // 文件 mtime 关闭后不变；目录 mtime 可能被 NTFS 惰性回写，不跨两次真实读盘比较
+                assert_eq!(x.mtime, y.mtime, "第 {i} 项文件 mtime 不一致");
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_subtree_matches_sequential_order_and_indices_exactly() {
+        let dir = std::env::temp_dir().join(format!("anything-subtree-par-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for top in 0..8 {
+            let mut p = dir.join(format!("top{top} 子目录"));
+            std::fs::create_dir_all(&p).unwrap();
+            for depth in 0..7 {
+                p = p.join(format!("层{depth}_{}", (top + depth) % 3));
+                std::fs::create_dir_all(&p).unwrap();
+                for f in 0..5 {
+                    std::fs::write(p.join(format!("f{f}_{top}_{depth}.txt")), vec![b'x'; (top * 7 + f + 1) as usize]).unwrap();
+                }
+                if depth == 2 {
+                    std::fs::create_dir_all(p.join("$Recycle.Bin")).unwrap();
+                    std::fs::write(p.join("$Recycle.Bin\\excluded.txt"), b"e").unwrap();
+                }
+            }
+        }
+        std::fs::create_dir_all(dir.join("空目录")).unwrap();
+        let cfg = Config::default();
+        let root = dir.to_string_lossy().to_string();
+        let want = legacy_scan_subtree_seq(&root, &cfg);
+        let got = scan_subtree(&root, &cfg);
+        assert_same_structure_across_scans(&got, &want);
+        assert!(want.len() > 300, "测试树应有足够规模，实际 {}", want.len());
+        assert!(want.iter().any(|e| e.name == "$Recycle.Bin" && (e.flags & F_NOREC) != 0), "排除目录本身应列出但标 F_NOREC");
+        assert!(want.iter().all(|e| e.name != "excluded.txt"), "排除目录内部不应被递归进入");
+
+        // 立刻取消返回 None
+        assert!(scan_subtree_with_cancel(&root, &cfg, &|| true).is_none());
+        // 扫描到第 8 个目录时取消：也必须返回 None 而不是半成品
+        let cnt = std::sync::atomic::AtomicUsize::new(0);
+        let r = scan_subtree_with_cancel(&root, &cfg, &|| cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 8);
+        assert!(r.is_none(), "中途取消必须返回 None");
+
+        // insert_subtree 映射检查：先在内存里按 parent_local 链独立推导期望路径，再核对挂载结果
+        let mut expected: Vec<(String, u64, u8)> = Vec::with_capacity(got.len());
+        for i in 0..got.len() as u32 {
+            let mut idx = i;
+            let mut parts = Vec::new();
+            loop {
+                let e = &got[idx as usize];
+                parts.push(e.name.clone());
+                if e.parent_local == NONE { break; }
+                idx = e.parent_local;
+            }
+            expected.push((parts.iter().rev().cloned().collect::<Vec<_>>().join("\\"), got[i as usize].size, got[i as usize].flags));
+        }
+        expected.sort();
+        let mut ix_a = Index::new();
+        let ra = ix_a.push("R:", b"r:", None, NONE, F_DIR, 0, 1);
+        ix_a.rebuild_map();
+        insert_subtree(&mut ix_a, ra, got);
+        assert_eq!(ix_a.len(), 1 + expected.len(), "挂载后条目总数不符");
+        let mut actual: Vec<(String, u64, u8)> = Vec::new();
+        for id in 0..ix_a.len() as u32 {
+            if id == ra { continue; }
+            // full_path 形如 R:\a\b -> 去掉 R:\ 前缀
+            let fp = ix_a.full_path(id);
+            let rel = fp.strip_prefix("R:\\").unwrap().to_string();
+            actual.push((rel, ix_a.size[id as usize], ix_a.flags[id as usize]));
+        }
+        actual.sort();
+        assert_eq!(actual, expected, "insert_subtree 后路径/属性多重集合与 parent_local 推导不符");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

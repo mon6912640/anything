@@ -6,10 +6,12 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use rayon::prelude::*;
+
 use crate::config::{Config, Rescan, index_path};
 use crate::index::{F_DIR, F_NOREC, Index, NONE};
 use crate::query::{self, Query, SortCol};
-use crate::scan::{SubEntry, insert_subtree, is_ssd, join, scan_root, scan_subtree, should_recurse, stat, threads_for};
+use crate::scan::{SubEntry, insert_subtree, is_ssd, join, scan_root, scan_subtree_with_cancel, should_recurse, stat, subtree_pool, threads_for};
 use crate::store;
 use crate::util::{fold, fold_into, group_digits, pinyin_initials, split_parent};
 use crate::watch::{Ev, Info, Watchers};
@@ -40,6 +42,7 @@ pub struct Engine {
     pub scanning: AtomicBool,
     pub scan_progress: AtomicUsize,
     scan_cancel: AtomicBool,
+    shutting_down: AtomicBool,
     /// 重扫期间收到的事件，扫完后补到新索引上；同时作为“应用变更”的串行锁
     replay: Mutex<Option<Vec<Ev>>>,
     pending_roots: Mutex<Vec<String>>,
@@ -71,6 +74,7 @@ impl Engine {
             scanning: AtomicBool::new(false),
             scan_progress: AtomicUsize::new(0),
             scan_cancel: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             replay: Mutex::new(None),
             pending_roots: Mutex::new(Vec::new()),
             rescan_after: Mutex::new(Vec::new()),
@@ -365,6 +369,7 @@ impl Engine {
     }
 
     fn apply_batch(self: &Arc<Self>, mut evs: Vec<Ev>) {
+        if self.shutting_down.load(SeqCst) { return; }
         let cfg = self.cfg();
         let mut overflow: Vec<String> = Vec::new();
         for e in &evs {
@@ -384,7 +389,8 @@ impl Engine {
                 let ix = self.index.read().unwrap();
                 plan_io(&ix, &evs, &cfg)
             };
-            let prepared = run_io(jobs, &cfg);
+            let prepared = run_io(jobs, &cfg, &|| self.shutting_down.load(SeqCst));
+            if self.shutting_down.load(SeqCst) { drop(replay); return; }
             {
                 let mut ix = self.index.write().unwrap();
                 apply(&mut ix, &evs, &cfg, prepared);
@@ -492,6 +498,7 @@ impl Engine {
     /// 退出前调用。只通知监视线程停下，不在界面线程上等它们退出。
     pub fn shutdown(&self) {
         self.scan_cancel.store(true, SeqCst);
+        self.shutting_down.store(true, SeqCst);
         if let Some(w) = self.watchers.lock().unwrap().take() {
             std::thread::Builder::new().name("anything-unwatch".into()).spawn(move || w.stop()).ok();
         }
@@ -699,30 +706,52 @@ fn plan_io(ix: &Index, evs: &[Ev], cfg: &Config) -> Vec<IoJob> {
     jobs
 }
 
-fn run_io(jobs: Vec<IoJob>, cfg: &Config) -> Prepared {
-    let mut info = HashMap::new();
-    let mut subs = HashMap::new();
-    for job in jobs {
+struct JobDone {
+    key: usize,
+    info: Info,
+    subs: Option<Vec<SubEntry>>,
+}
+
+fn run_io(jobs: Vec<IoJob>, cfg: &Config, cancel: &(dyn Fn() -> bool + Sync)) -> Prepared {
+    let run_one = move |job: IoJob| -> Option<JobDone> {
+        if cancel() { return None; }
         let got = match job.info {
             Some(i) => i,
             None => match stat(&job.full).map(Info::from) {
                 Some(i) => i,
-                None => continue,
+                None => return None,
             },
         };
         let name = split_parent(&job.full).1;
         let rec = job.tree && got.attr & ATTR_DIR != 0 && should_recurse(got.attr, got.tag) && !cfg.is_excluded_dir(&job.full, &fold(name));
-        if rec {
-            subs.insert(job.key, scan_subtree(&job.full, cfg));
+        let subs = if rec { scan_subtree_with_cancel(&job.full, cfg, cancel) } else { None };
+        if cancel() || (rec && subs.is_none()) {
+            return None; // 子树扫描中途被取消：丢弃整项，绝不并入不完整子树
         }
-        info.insert(job.key, got);
+        Some(JobDone { key: job.key, info: got, subs })
+    };
+    // 在专用受限 I/O 池上并行多个 job，不占用搜索用的全局 rayon 池；collect 保持 jobs 原顺序
+    let results: Vec<Option<JobDone>> = if jobs.len() > 1 {
+        if let Some(pool) = subtree_pool() {
+            pool.install(|| jobs.into_par_iter().map(run_one).collect())
+        } else {
+            jobs.into_iter().map(run_one).collect()
+        }
+    } else {
+        jobs.into_iter().map(run_one).collect()
+    };
+    let mut info = HashMap::new();
+    let mut subs = HashMap::new();
+    for r in results.into_iter().flatten() {
+        if let Some(s) = r.subs { subs.insert(r.key, s); }
+        info.insert(r.key, r.info);
     }
     Prepared { info, subs }
 }
 
 /// 在不持有索引写锁的情况下，把事件里缺的属性和新目录的子树读好。
 pub fn preload(ix: &Index, evs: &[Ev], cfg: &Config) -> Prepared {
-    run_io(plan_io(ix, evs, cfg), cfg)
+    run_io(plan_io(ix, evs, cfg), cfg, &|| false)
 }
 
 /// 把一批文件系统事件应用到索引。读盘由 `preload` 提前完成，这里不再访问磁盘。
@@ -1442,6 +1471,86 @@ mod tests {
         assert!(find(&ix, "R2:", "fresh2.txt").is_some());
         assert!(find(&ix, "R2:", "live2.txt").is_some());
         assert!(find(&ix, "R2:", "keep.txt").is_none());
+    }
+
+    #[test]
+    fn parallel_preload_jobs_match_legacy_sequential_and_shutdown_skips() {
+        // 旧串行预读参照：jobs 逐个 stat + 串行扫子树
+        fn legacy_preload_seq(ix: &Index, evs: &[Ev], cfg: &Config) -> Prepared {
+            let jobs = plan_io(ix, evs, cfg);
+            let mut info = HashMap::new();
+            let mut subs = HashMap::new();
+            for job in jobs {
+                let got = match job.info {
+                    Some(i) => i,
+                    None => match stat(&job.full).map(Info::from) {
+                        Some(i) => i,
+                        None => continue,
+                    },
+                };
+                let name = split_parent(&job.full).1;
+                let rec = job.tree && got.attr & ATTR_DIR != 0 && should_recurse(got.attr, got.tag) && !cfg.is_excluded_dir(&job.full, &fold(name));
+                if rec {
+                    // 串行逐目录扫描（使用公开顺序结果一致的 scan_root 逻辑不便，直接用简单的栈遍历）
+                    subs.insert(job.key, crate::scan::scan_subtree_seq_for_test(&job.full, cfg));
+                }
+                info.insert(job.key, got);
+            }
+            Prepared { info, subs }
+        }
+
+        let root_path = std::env::temp_dir().join(format!("anything-preload-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root_path);
+        for d in 0..8 {
+            let dir = root_path.join(format!("sub_{d}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for s in 0..4 {
+                let deep = dir.join(format!("s{s}")).join("更深");
+                std::fs::create_dir_all(&deep).unwrap();
+                for f in 0..7 {
+                    std::fs::write(deep.join(format!("文件_{}_{}.txt", s, f)), vec![b'a'; d + s + f + 1]).unwrap();
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let cfg = Config::default();
+        let root_str = root_path.to_string_lossy().to_string();
+        let mut base = Index::new();
+        base.push(&root_str, &fold(&root_str), None, NONE, F_DIR, 0, 1);
+        base.rebuild_map();
+        let root: Arc<str> = Arc::from(root_str.as_str());
+        let evs: Vec<Ev> = (0..8).map(|d| Ev::Add { root: root.clone(), rel: format!("sub_{d}"), info: None }).collect();
+
+        let ix_new = base.extract(|_| true);
+        let mut ix_new2 = ix_new;
+        let mut ix_old = base.extract(|_| true);
+        let pre_new = preload(&ix_new2, &evs, &cfg);
+        let pre_old = legacy_preload_seq(&ix_old, &evs, &cfg);
+        apply(&mut ix_new2, &evs, &cfg, pre_new);
+        apply(&mut ix_old, &evs, &cfg, pre_old);
+
+        assert!(ix_new2.len() > 250, "测试子树应有足够规模：{}", ix_new2.len());
+        assert_eq!(ix_new2.len(), ix_old.len());
+        assert_eq!(ix_new2.parent, ix_old.parent);
+        assert_eq!(ix_new2.flags, ix_old.flags);
+        assert_eq!(ix_new2.names, ix_old.names);
+        assert_eq!(ix_new2.folded, ix_old.folded);
+        assert_eq!(ix_new2.size, ix_old.size);
+        for i in 0..ix_new2.len() {
+            if ix_new2.flags[i] & F_DIR == 0 {
+                assert_eq!(ix_new2.mtime[i], ix_old.mtime[i], "文件 mtime 不一致 idx={i}");
+            }
+        }
+        assert_eq!(ix_new2.py_owner, ix_old.py_owner);
+
+        // 退出标志置位后 apply_batch 不再把预读结果写进索引
+        let eng = seed(&root_str);
+        let before_len = eng.index.read().unwrap().len();
+        eng.shutting_down.store(true, SeqCst);
+        eng.apply_batch(vec![Ev::Add { root: root.clone(), rel: "sub_0".into(), info: None }]);
+        assert_eq!(eng.index.read().unwrap().len(), before_len, "shutting_down 时 apply_batch 必须直接跳过");
+
+        let _ = std::fs::remove_dir_all(&root_path);
     }
 
     #[test]

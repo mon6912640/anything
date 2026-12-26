@@ -1292,7 +1292,7 @@ mod tests {
         let mut seed = 42u64;
         let mut rnd = |n: usize| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1); ((seed >> 33) as usize) % n };
         for i in 0..600 {
-            let (nm, fb, py) = pools[rnd(pools.len())];
+            let (nm, _fb, py) = pools[rnd(pools.len())];
             let p = if rnd(2) == 0 { d1 } else { d2 };
             let name = format!("{}_{}", nm, i);
             let f = fold(&name);
